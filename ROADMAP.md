@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [本机 TCP 回显与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)已验收并归档。尚未接入 RTMP 或 HTTP-FLV。
+**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)与 M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)均已验收并归档。尚未实现 H.264/AAC 解帧、GOP 缓存或 HTTP-FLV 播放出口。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M1.1 已归档（[验证记录](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)），准备 M1.2 RTMP 推流接入提案。到 M1.4 再开始用真实播放器看画面。
+**下一步**　M1.2 已归档（[验证记录](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)），准备 M1.3 音视频解帧与 GOP 缓存提案。到 M1.4 再开始用真实播放器看画面。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -36,8 +36,8 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M1.2 RTMP 推流接入
 
-- [ ] 完成双向握手、Chunk 分拆与重组、控制消息、AMF0 读写和 `connect`、`createStream`、`publish` 应答。按规范化的虚拟主机、应用名和流名确定流键，排除协议后缀、分片编号和临时鉴权参数。同一流键只允许一个发布者。
-- [ ] **验收**　先用字节样本验证逐字节分段、交错分块、扩展时间戳、截断、异常长度和越序命令。再由 OBS 发布，确认持续收到音视频消息。第二个同键发布者被拒，原发布者不受影响。原发布者断开后可以重推，旧连接清理不能关闭新流。
+- [x] 完成双向握手、Chunk 分拆与重组、控制消息、AMF0 读写和 `connect`、`createStream`、`publish` 应答。按规范化的虚拟主机、应用名和流名确定流键，排除协议后缀、分片编号和临时鉴权参数。同一流键只允许一个发布者。
+- [x] **验收**　先用字节样本验证逐字节分段、交错分块、扩展时间戳、截断、异常长度和越序命令。再由 OBS 发布，确认持续收到音视频消息。第二个同键发布者被拒，原发布者不受影响。原发布者断开后可以重推，旧连接清理不能关闭新流。
 
 ### M1.3 音视频与中途加入
 

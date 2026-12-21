@@ -1,6 +1,6 @@
 # StreamRelay 仓库开发约束
 
-适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 [工程基线](docs/baseline.md)已验收。M1.1 仅在显式 `--echo` 时监听本机 TCP，见[启动与测试](README.md#在-linux-下编译和运行)。后续 RTMP 和 HTTP-FLV 单独提案。
+适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 [工程基线](docs/baseline.md)、M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)与 M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)已验收并归档，当前主程序在显式 `--rtmp` 时监听本机 RTMP 推流，见[启动与测试](README.md#在-linux-下编译和运行)。后续音视频解帧、GOP 缓存和 HTTP-FLV 单独提案。
 
 ## Spec + TDD
 
