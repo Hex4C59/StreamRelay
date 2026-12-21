@@ -1,8 +1,11 @@
 #include "net/server.hpp"
+#include "protocol/rtmp/registry.hpp"
+#include "protocol/rtmp/session.hpp"
 
 #include <charconv>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -12,13 +15,15 @@ namespace {
 
 streamrelay::Options parse_options(int argc, char** argv) {
     streamrelay::Options options;
+    options.port = 1935;
+    options.ready_scheme = "rtmp";
     std::set<std::string> seen;
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
         if (!seen.insert(key).second) {
             throw std::invalid_argument("duplicate " + key);
         }
-        if (key == "--echo") {
+        if (key == "--rtmp") {
             continue;
         }
         if (key != "--port" && key != "--workers" &&
@@ -47,8 +52,8 @@ streamrelay::Options parse_options(int argc, char** argv) {
             options.write_timeout_ms = value;
         }
     }
-    if (!seen.count("--echo")) {
-        throw std::invalid_argument("missing --echo");
+    if (!seen.count("--rtmp")) {
+        throw std::invalid_argument("missing --rtmp");
     }
     return options;
 }
@@ -57,7 +62,9 @@ streamrelay::Options parse_options(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        streamrelay::serve(parse_options(argc, argv));
+        auto options = parse_options(argc, argv);
+        auto registry = std::make_shared<streamrelay::rtmp::PublishRegistry>();
+        streamrelay::serve(options, streamrelay::rtmp::make_rtmp_session_factory(registry));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "START_FAILED " << error.what() << '\n';

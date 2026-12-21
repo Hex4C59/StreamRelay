@@ -36,7 +36,7 @@ void prepare_diagnostics() {
 
 }  // namespace
 
-void serve(const Options& options) {
+void serve(const Options& options, SessionFactory factory) {
     prepare_diagnostics();
     sigset_t mask;
     sigemptyset(&mask);
@@ -65,7 +65,7 @@ void serve(const Options& options) {
     std::vector<std::unique_ptr<Worker>> workers;
     for (int i = 0; i < options.workers; ++i) {
         try {
-            workers.push_back(std::make_unique<Worker>(options, slots, shutdown));
+            workers.push_back(std::make_unique<Worker>(options, slots, shutdown, factory));
         } catch (const std::exception& error) {
             // Release descriptors before formatting the failure (including EMFILE).
             listener = Fd{};
@@ -73,7 +73,7 @@ void serve(const Options& options) {
             throw std::runtime_error("worker " + std::to_string(i) + ": " + error.what());
         }
     }
-    std::printf("READY tcp://127.0.0.1:%d\n", ntohs(addr.sin_port));
+    std::printf("READY %s://127.0.0.1:%d\n", options.ready_scheme.c_str(), ntohs(addr.sin_port));
     std::fflush(stdout);
 
     std::size_t next = 0;

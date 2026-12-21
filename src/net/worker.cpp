@@ -11,11 +11,11 @@
 
 namespace streamrelay {
 
-Worker::Worker(const Options& options, Slots& slots, Shutdown& shutdown)
+Worker::Worker(const Options& options, Slots& slots, Shutdown& shutdown, SessionFactory factory)
     : options_(options),
       poller_(checked(epoll_create1(EPOLL_CLOEXEC), "epoll_create1")),
       wake_(checked(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), "eventfd")), slots_(slots),
-      shutdown_(shutdown) {
+      shutdown_(shutdown), factory_(std::move(factory)) {
     timer_ = Fd(checked(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC), "timerfd"));
     watch(poller_.get(), EPOLL_CTL_ADD, timer_.get(), EPOLLIN, 1);
     watch(poller_.get(), EPOLL_CTL_ADD, wake_.get(), EPOLLIN, 0);
@@ -78,6 +78,7 @@ void Worker::receive_clients() {
             break;
         }
         const auto id = entry.lease.id;
+        entry.session = factory_ ? factory_() : std::make_unique<EchoSession>();
         watch(poller_.get(), EPOLL_CTL_ADD, entry.fd.get(), EPOLLIN, id);
         entry.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
         clients_.insert(std::move(entry));
@@ -117,20 +118,46 @@ bool Worker::service(Connection& client, std::uint32_t flags) {
         }
     }
     std::size_t reads = kIoBudget;
+    class Sink final : public ConnectionSink {
+    public:
+        explicit Sink(Connection& conn) : conn_(conn) {}
+        bool send(std::string_view data) override {
+            if (data.empty()) {
+                return true;
+            }
+            if (!conn_.enqueue(data.data(), data.size())) {
+                output_limit_ = true;
+                return false;
+            }
+            return true;
+        }
+        bool output_limit() const { return output_limit_; }
+
+    private:
+        Connection& conn_;
+        bool output_limit_ = false;
+    };
+
     while (reads && !client.eof && !shutdown_.requested()) {
         const ssize_t n = recv(fd, input_.reserve_tail(reads), reads, 0);
         if (n > 0) {
             client.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
             reads -= n;
             input_.commit(n);
-            const bool fits = client.enqueue(input_.data(), input_.size());
+            Sink sink(client);
+            const SessionAction action = client.session->on_data(
+                std::string_view(input_.data(), input_.size()), sink);
             input_.consume(n);
-            if (!fits) {
+            if (sink.output_limit()) {
                 std::fputs("CLOSE output_limit\n", stderr);
                 return false;
             }
             if (!flush()) {
                 return false;
+            }
+            if (action == SessionAction::kClose) {
+                client.eof = true;
+                break;
             }
         } else if (n < 0 && errno == EAGAIN) {
             break;

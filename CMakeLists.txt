@@ -30,8 +30,19 @@ target_include_directories(streamrelay_network PUBLIC src)
 target_link_libraries(streamrelay_network PUBLIC Threads::Threads)
 configure_target(streamrelay_network)
 
+add_library(streamrelay_rtmp STATIC
+    src/protocol/rtmp/amf0.cpp
+    src/protocol/rtmp/chunk.cpp
+    src/protocol/rtmp/handshake.cpp
+    src/protocol/rtmp/registry.cpp
+    src/protocol/rtmp/session.cpp
+    src/protocol/rtmp/stream_key.cpp)
+target_include_directories(streamrelay_rtmp PUBLIC src)
+target_link_libraries(streamrelay_rtmp PUBLIC streamrelay_network)
+configure_target(streamrelay_rtmp)
+
 add_executable(streamrelay src/main.cpp)
-target_link_libraries(streamrelay PRIVATE streamrelay_network)
+target_link_libraries(streamrelay PRIVATE streamrelay_rtmp)
 configure_target(streamrelay)
 
 include(CTest)
@@ -42,6 +53,11 @@ if(BUILD_TESTING)
     target_link_libraries(network_tests PRIVATE streamrelay_network GTest::gtest_main)
     configure_target(network_tests)
     gtest_discover_tests(network_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(rtmp_tests tests/rtmp_test.cpp)
+    target_link_libraries(rtmp_tests PRIVATE streamrelay_rtmp GTest::gtest_main)
+    configure_target(rtmp_tests)
+    gtest_discover_tests(rtmp_tests PROPERTIES TIMEOUT 10)
 
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle

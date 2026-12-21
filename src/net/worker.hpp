@@ -29,7 +29,8 @@ private:
 
 class Worker {
 public:
-    Worker(const Options& options, Slots& slots, Shutdown& shutdown);
+    Worker(const Options& options, Slots& slots, Shutdown& shutdown,
+           SessionFactory factory = make_echo_session_factory());
     void wake_for_stop();
     ~Worker();
     ConnectionId submit(Fd client);
@@ -49,6 +50,7 @@ private:
     Slots& slots_;
     Inbox inbox_;
     Shutdown& shutdown_;
+    SessionFactory factory_;
     bool draining_ = false;
     bool service(Connection& client, std::uint32_t flags);
     void schedule(std::uint64_t id, std::uint32_t flags);

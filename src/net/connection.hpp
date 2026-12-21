@@ -3,6 +3,7 @@
 #include "buffer.hpp"
 #include "deadlines.hpp"
 #include "fd.hpp"
+#include "session.hpp"
 #include "slots.hpp"
 
 #include <sys/socket.h>
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <utility>
 
 namespace streamrelay {
@@ -23,10 +25,25 @@ struct Connection {
     explicit Connection(Fd socket, Slots::Lease slot = {})
         : fd(std::move(socket)), lease(std::move(slot)) {}
 
+    Connection(Connection&&) noexcept = default;
+    Connection& operator=(Connection&&) noexcept = default;
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+
+    ~Connection() { close_session(); }
+
+    void close_session() {
+        if (session) {
+            auto owned = std::move(session);
+            owned->on_close();
+        }
+    }
+
     Fd fd;
     Slots::Lease lease;
     Deadlines deadlines;
     Buffer output{kOutputLimit};
+    std::unique_ptr<Session> session;
     std::uint32_t pending = 0;
     bool blocked = false;
     bool eof = false;
