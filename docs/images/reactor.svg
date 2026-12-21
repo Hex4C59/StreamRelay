@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 350" width="900" height="350" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title>同一个工作线程依次处理小周和小林的连接，记录每个人的发送进度</title>
+<defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#49647a"/></marker></defs>
+<rect width="100%" height="100%" rx="16" fill="#f5f8fb"/>
+<text x="91" y="42" text-anchor="middle" font-size="18" fill="#19354c" font-weight="700">先后顺序</text>
+<text x="321" y="42" text-anchor="middle" font-size="19" fill="#19354c" font-weight="700">连接发生了什么</text>
+<text x="708" y="42" text-anchor="middle" font-size="19" fill="#19354c" font-weight="700">同一个工作线程怎么做</text>
+<path d="M91 120v47" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<circle cx="91" cy="97" r="22" fill="#944506"/>
+<text x="91" y="104" text-anchor="middle" font-size="21" fill="white" font-weight="700">1</text>
+<rect x="150" y="62" width="342" height="70" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="321" y="104" text-anchor="middle" font-size="21" fill="#19354c" font-weight="400">暂时无法给小周发送数据</text>
+<path d="M492 97h43" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<rect x="540" y="62" width="336" height="70" rx="12" fill="#fff0da" stroke="#edbd79" stroke-width="1.5"/>
+<text x="708" y="104" text-anchor="middle" font-size="20" fill="#944506" font-weight="700">记下发到哪里，先处理其他连接</text>
+<path d="M91 216v47" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<circle cx="91" cy="193" r="22" fill="#06685b"/>
+<text x="91" y="200" text-anchor="middle" font-size="21" fill="white" font-weight="700">2</text>
+<rect x="150" y="158" width="342" height="70" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="321" y="200" text-anchor="middle" font-size="21" fill="#19354c" font-weight="400">小林的连接可以正常发送</text>
+<path d="M492 193h43" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<rect x="540" y="158" width="336" height="70" rx="12" fill="#ddf5ef" stroke="#82c8bb" stroke-width="1.5"/>
+<text x="708" y="200" text-anchor="middle" font-size="20" fill="#06685b" font-weight="700">继续给小林发送直播</text>
+<circle cx="91" cy="289" r="22" fill="#2056a6"/>
+<text x="91" y="296" text-anchor="middle" font-size="21" fill="white" font-weight="700">3</text>
+<rect x="150" y="254" width="342" height="70" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="321" y="296" text-anchor="middle" font-size="21" fill="#19354c" font-weight="400">小周的连接又能发送了</text>
+<path d="M492 289h43" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<rect x="540" y="254" width="336" height="70" rx="12" fill="#e6efff" stroke="#96b6e8" stroke-width="1.5"/>
+<text x="708" y="296" text-anchor="middle" font-size="20" fill="#2056a6" font-weight="700">从刚才停下的位置接着发</text>
+</svg>

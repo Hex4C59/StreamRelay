@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 250" width="900" height="250" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title>同一个地区的两位观众看同一场直播，附近的服务器只从源站取一份</title>
+<defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#49647a"/></marker></defs>
+<rect width="100%" height="100%" rx="16" fill="#f5f8fb"/>
+<rect x="24" y="79" width="190" height="92" rx="12" fill="#e6efff" stroke="#96b6e8" stroke-width="1.5"/>
+<text x="119" y="116" text-anchor="middle" font-size="23" fill="#2056a6" font-weight="700">源站</text>
+<text x="119" y="148" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">接收主播的直播</text>
+<rect x="363" y="79" width="233" height="92" rx="12" fill="#ddf5ef" stroke="#82c8bb" stroke-width="1.5"/>
+<text x="479" y="116" text-anchor="middle" font-size="23" fill="#06685b" font-weight="700">附近的服务器</text>
+<text x="479" y="148" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">把直播分发给本地观众</text>
+<rect x="699" y="18" width="177" height="92" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="787" y="55" text-anchor="middle" font-size="23" fill="#19354c" font-weight="700">小林</text>
+<text x="787" y="87" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">先加入</text>
+<rect x="699" y="140" width="177" height="92" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="787" y="177" text-anchor="middle" font-size="23" fill="#19354c" font-weight="700">小周</text>
+<text x="787" y="209" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">后加入</text>
+<path d="M214 125H358" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="288" y="108" text-anchor="middle" font-size="19" fill="#19354c" font-weight="400">只传一份</text>
+<path d="M596 125H643V64H694" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<path d="M643 125V186H694" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+</svg>

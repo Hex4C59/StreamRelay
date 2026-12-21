@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 356" width="900" height="356" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title>一台服务器内部，网络层负责收发，协议层负责拆包与打包，媒体层管理直播内容</title>
+<defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#49647a"/></marker></defs>
+<rect width="100%" height="100%" rx="16" fill="#f5f8fb"/>
+<text x="136" y="40" text-anchor="middle" font-size="21" fill="#2056a6" font-weight="700">网络层</text>
+<text x="445" y="40" text-anchor="middle" font-size="21" fill="#19354c" font-weight="700">协议层</text>
+<text x="758" y="40" text-anchor="middle" font-size="21" fill="#06685b" font-weight="700">媒体层</text>
+<rect x="22" y="61" width="228" height="92" rx="12" fill="#e6efff" stroke="#96b6e8" stroke-width="1.5"/>
+<text x="136" y="98" text-anchor="middle" font-size="23" fill="#2056a6" font-weight="700">① 收到数据</text>
+<text x="136" y="130" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">从主播的连接读取</text>
+<rect x="331" y="61" width="228" height="92" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="445" y="98" text-anchor="middle" font-size="23" fill="#19354c" font-weight="700">② 拆开数据</text>
+<text x="445" y="130" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">取出画面和声音</text>
+<rect x="640" y="61" width="236" height="266" rx="12" fill="#ddf5ef" stroke="#82c8bb" stroke-width="1.5"/>
+<text x="758" y="147" text-anchor="middle" font-size="23" fill="#06685b" font-weight="700">③ 管理这场直播</text>
+<text x="758" y="192" text-anchor="middle" font-size="19" fill="#19354c" font-weight="400">保存最近一段内容</text>
+<text x="758" y="226" text-anchor="middle" font-size="19" fill="#19354c" font-weight="400">记录谁在看</text>
+<text x="758" y="260" text-anchor="middle" font-size="19" fill="#19354c" font-weight="400">按顺序交给播放端</text>
+<rect x="331" y="235" width="228" height="92" rx="12" fill="#fff" stroke="#c1cfda" stroke-width="1.5"/>
+<text x="445" y="272" text-anchor="middle" font-size="23" fill="#19354c" font-weight="700">④ 重新打包</text>
+<text x="445" y="304" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">按播放器的要求组织</text>
+<rect x="22" y="235" width="228" height="92" rx="12" fill="#e6efff" stroke="#96b6e8" stroke-width="1.5"/>
+<text x="136" y="272" text-anchor="middle" font-size="23" fill="#2056a6" font-weight="700">⑤ 发给观众</text>
+<text x="136" y="304" text-anchor="middle" font-size="18" fill="#19354c" font-weight="400">分别记录发送进度</text>
+<path d="M250 107H326" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<path d="M559 107H635" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<path d="M640 281H564" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<path d="M331 281H255" fill="none" stroke="#49647a" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="136" y="201" text-anchor="middle" font-size="18" fill="#2056a6" font-weight="700">同一套收发代码</text>
+<text x="445" y="201" text-anchor="middle" font-size="17" fill="#19354c" font-weight="400">↑ RTMP   ↓ HTTP-FLV</text>
+</svg>

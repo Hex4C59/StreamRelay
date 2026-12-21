@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.svg text eol=lf
+*.bin binary
+*.flv binary
+*.aac binary
+*.h264 binary
+*.ts binary
+*.pcap binary
