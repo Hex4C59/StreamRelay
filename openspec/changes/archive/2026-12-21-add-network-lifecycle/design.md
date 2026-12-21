@@ -2,7 +2,7 @@
 
 ## Context
 
-[StreamRelay M0](../../../docs/baseline.md) 的 `src/main.cpp` 只有打印与退出，`src/net/` 和 `tests/` 尚无实现。现有 CMake 只给可执行目标设置检测参数，CTest 仅注册 `startup_smoke`。本设计沿用[架构中的线程归属](../../../ARCHITECTURE.md#开发参考)，对应[进程规格](specs/server-lifecycle/spec.md)和[连接规格](specs/tcp-connections/spec.md)。
+[StreamRelay M0](../../../../docs/baseline.md) 的 `src/main.cpp` 只有打印与退出，`src/net/` 和 `tests/` 尚无实现。现有 CMake 只给可执行目标设置检测参数，CTest 仅注册 `startup_smoke`。本设计沿用[架构中的线程归属](../../../../ARCHITECTURE.md#开发参考)，对应[进程规格](specs/server-lifecycle/spec.md)和[连接规格](specs/tcp-connections/spec.md)。
 
 ## Goals / Non-Goals
 
@@ -81,7 +81,7 @@
 2. 取得首个 `PONG` 后，让一个回显客户端暂停读取，确认存在未发送数据，保持低于硬上限，写阻塞和空闲超时均设为 60000 ms。另一个客户端继续核对回显。先观察慢读期间的心跳，再根据上一轮间隔，约在下一次预期心跳前 1 秒向 StreamRelay 发停机信号。
 3. 用同一观察时基记录积压、排空开始、进程退出与各次 `PONG`。要求原业务会话持续收到 `ping-1` 至 `ping-6` 的响应，正常结束，无掉线或重新登录。积压期间、排空期间、退出后各需至少一次响应。若排空过快或时间无法对齐，记录窗口未覆盖并重测，不能据前后两次响应推断中间成功。
 
-两项只记录字节完整性和同时运行时的观察结果。WebSocket 信令端点与 TCP 回显端点不能互换。真实媒体地址交接和播放器验收遵循[后续联调条件](../../../ROADMAP.md#可选的下游互通验证)。
+两项只记录字节完整性和同时运行时的观察结果。WebSocket 信令端点与 TCP 回显端点不能互换。真实媒体地址交接和播放器验收遵循[后续联调条件](../../../../ROADMAP.md#可选的下游互通验证)。
 
 ## Risks / Trade-offs
 

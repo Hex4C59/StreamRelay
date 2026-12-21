@@ -1,6 +1,6 @@
 # Proposal
 
-**StreamRelay M1.1 · 网络与进程生命周期**　草案，待集中确认。基于[已验收的 M0](../../../docs/baseline.md)（`113f68e`）。
+**StreamRelay M1.1 · 网络与进程生命周期**　已于 2026-12-21 验收并归档。基于[已验收的 M0](../../../../docs/baseline.md)（`113f68e`）。
 
 ## Why
 
@@ -28,5 +28,5 @@
 ## Impact
 
 - StreamRelay 的 `src/main.cpp`、`src/net/`、构建配置和 `tests/` 将变更。用真实进程测试替换 `startup_smoke`，同步更新启动和验证说明。沿用 Linux C++17、CMake、CTest 和本地 GoogleTest。
-- 必测部分无需 LiveMesh、数据库或媒体客户端。两项可选观察分别使用脱敏样本和独立运行的业务会话，不修改 LiveMesh，不在两个仓库之间引用源码或构建产物。真实媒体联调沿用[路线图](../../../ROADMAP.md#可选的下游互通验证)的准入条件。
+- 必测部分无需 LiveMesh、数据库或媒体客户端。两项可选观察分别使用脱敏样本和独立运行的业务会话，不修改 LiveMesh，不在两个仓库之间引用源码或构建产物。真实媒体联调沿用[路线图](../../../../ROADMAP.md#可选的下游互通验证)的准入条件。
 - 审查时先看上方两份验收规格，再看[关键设计与可选验证](design.md)和[实施任务](tasks.md)。确认后再编码。

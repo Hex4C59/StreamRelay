@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M1.1 本机网络验证，待开发者验收**　Linux 主程序只提供显式 TCP 回显，尚无 RTMP、HTTP-FLV 或其他推拉流能力。
+**M1.1 本机网络验证已于 2026-12-21 验收并归档**　Linux 主程序当前仅提供显式 TCP 回显，尚无 RTMP、HTTP-FLV 或其他推拉流能力。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.1 提案](openspec/changes/add-network-lifecycle/proposal.md)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [M1.1 验收记录](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
