@@ -24,10 +24,13 @@ struct IngestStats {
 
 using MediaObserver =
     std::function<void(const StreamKey&, std::uint64_t generation, const RtmpMessage&)>;
+using PublishLifecycleObserver =
+    std::function<void(const StreamKey&, std::uint64_t generation, bool started)>;
 
 class RtmpSession final : public Session {
 public:
-    explicit RtmpSession(PublishRegistry& registry, MediaObserver observer = {});
+    explicit RtmpSession(PublishRegistry& registry, MediaObserver observer = {},
+                         PublishLifecycleObserver lifecycle_observer = {});
     ~RtmpSession() override;
 
     SessionAction on_data(std::string_view data, ConnectionSink& sink) override;
@@ -62,6 +65,7 @@ private:
 
     PublishRegistry& registry_;
     MediaObserver observer_;
+    PublishLifecycleObserver lifecycle_observer_;
     State state_ = State::kHandshake;
     Handshake handshake_;
     ChunkDecoder decoder_;
@@ -81,6 +85,7 @@ private:
 };
 
 SessionFactory make_rtmp_session_factory(std::shared_ptr<PublishRegistry> registry,
-                                         MediaObserver observer = {});
+                                         MediaObserver observer = {},
+                                         PublishLifecycleObserver lifecycle_observer = {});
 
 }  // namespace streamrelay::rtmp

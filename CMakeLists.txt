@@ -41,8 +41,16 @@ target_include_directories(streamrelay_rtmp PUBLIC src)
 target_link_libraries(streamrelay_rtmp PUBLIC streamrelay_network)
 configure_target(streamrelay_rtmp)
 
+add_library(streamrelay_media STATIC
+    src/media/codec.cpp
+    src/media/gop_cache.cpp
+    src/media/stream_hub.cpp)
+target_include_directories(streamrelay_media PUBLIC src)
+target_link_libraries(streamrelay_media PUBLIC Threads::Threads)
+configure_target(streamrelay_media)
+
 add_executable(streamrelay src/main.cpp)
-target_link_libraries(streamrelay PRIVATE streamrelay_rtmp)
+target_link_libraries(streamrelay PRIVATE streamrelay_rtmp streamrelay_media)
 configure_target(streamrelay)
 
 include(CTest)
@@ -58,6 +66,11 @@ if(BUILD_TESTING)
     target_link_libraries(rtmp_tests PRIVATE streamrelay_rtmp GTest::gtest_main)
     configure_target(rtmp_tests)
     gtest_discover_tests(rtmp_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(media_tests tests/media_test.cpp)
+    target_link_libraries(media_tests PRIVATE streamrelay_media streamrelay_rtmp GTest::gtest_main)
+    configure_target(media_tests)
+    gtest_discover_tests(media_tests PROPERTIES TIMEOUT 10)
 
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle

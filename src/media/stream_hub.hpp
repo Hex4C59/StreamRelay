@@ -1,0 +1,83 @@
+#pragma once
+
+#include "media/codec.hpp"
+#include "media/gop_cache.hpp"
+#include "media/packet.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace streamrelay::media {
+
+using PacketCallback = std::function<void(const MediaPacket&)>;
+using StreamEndCallback = std::function<void(std::uint64_t generation)>;
+
+enum class SubscribeStatus : std::uint8_t {
+    kSubscribed = 0,
+    kTimeout = 1,
+    kStreamEnded = 2,
+};
+
+struct SubscribeResult {
+    SubscribeStatus status = SubscribeStatus::kTimeout;
+    std::uint64_t subscriber_id = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t snapshot_last_sequence = 0;
+};
+
+struct StreamHubConfig {
+    GopCacheConfig cache_config{};
+    std::chrono::milliseconds default_wait_timeout{5000};
+};
+
+class StreamHub {
+public:
+    explicit StreamHub(StreamHubConfig config = {});
+    ~StreamHub();
+
+    bool on_publish_start(const std::string& stream_key, std::uint64_t generation);
+    bool on_media_packet(const std::string& stream_key, std::uint64_t generation,
+                         MediaPacket packet);
+    DemuxStatus on_video_tag(const std::string& stream_key, std::uint64_t generation,
+                             std::uint32_t ts32, const std::uint8_t* data, std::size_t size);
+    DemuxStatus on_audio_tag(const std::string& stream_key, std::uint64_t generation,
+                             std::uint32_t ts32, const std::uint8_t* data, std::size_t size);
+    DemuxStatus on_metadata_tag(const std::string& stream_key, std::uint64_t generation,
+                                std::uint32_t ts32, const std::uint8_t* data, std::size_t size);
+    bool on_publish_stop(const std::string& stream_key, std::uint64_t generation);
+
+    SubscribeResult subscribe(const std::string& stream_key, PacketCallback on_packet,
+                              StreamEndCallback on_end = {});
+    SubscribeResult subscribe(const std::string& stream_key, PacketCallback on_packet,
+                              StreamEndCallback on_end, std::chrono::milliseconds wait_timeout);
+    void unsubscribe(const std::string& stream_key, std::uint64_t subscriber_id);
+
+    bool is_stream_ready(const std::string& stream_key) const;
+    std::size_t subscriber_count(const std::string& stream_key) const;
+
+private:
+    struct StreamState;
+    struct SubscriberState;
+
+    std::shared_ptr<StreamState> get_or_create_stream(const std::string& stream_key);
+    std::shared_ptr<StreamState> find_stream(const std::string& stream_key) const;
+    bool push_locked_and_fanout(const std::shared_ptr<StreamState>& stream,
+                                std::uint64_t generation, MediaPacket packet);
+    void deliver_snapshot_and_drain(const std::shared_ptr<StreamState>& stream,
+                                    const std::shared_ptr<SubscriberState>& sub,
+                                    const GopSnapshot& snapshot);
+
+    StreamHubConfig config_;
+    mutable std::mutex hub_mutex_;
+    std::atomic<std::uint64_t> next_subscriber_id_{1};
+    std::unordered_map<std::string, std::shared_ptr<StreamState>> streams_;
+};
+
+}  // namespace streamrelay::media

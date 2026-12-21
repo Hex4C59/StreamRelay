@@ -38,8 +38,11 @@ std::uint32_t read_be32(const char* ptr) {
 
 }  // namespace
 
-RtmpSession::RtmpSession(PublishRegistry& registry, MediaObserver observer)
-    : registry_(registry), observer_(std::move(observer)) {}
+RtmpSession::RtmpSession(PublishRegistry& registry, MediaObserver observer,
+                         PublishLifecycleObserver lifecycle_observer)
+    : registry_(registry),
+      observer_(std::move(observer)),
+      lifecycle_observer_(std::move(lifecycle_observer)) {}
 
 RtmpSession::~RtmpSession() {
     release_publish();
@@ -51,6 +54,9 @@ void RtmpSession::release_publish() {
     }
     publishing_ = false;
     registry_.release(stream_key_, generation_);
+    if (lifecycle_observer_) {
+        lifecycle_observer_(stream_key_, generation_, false);
+    }
     std::fprintf(stderr,
                  "RTMP_PUBLISH_STOP key=%s gen=%llu audio=%llu video=%llu data=%llu bytes=%llu\n",
                  stream_key_.to_string().c_str(),
@@ -394,6 +400,9 @@ bool RtmpSession::handle_publish(const RtmpMessage& msg, const std::vector<Amf0V
     generation_ = *gen;
     publishing_ = true;
     state_ = State::kPublishing;
+    if (lifecycle_observer_) {
+        lifecycle_observer_(stream_key_, generation_, true);
+    }
 
     std::fprintf(stderr, "RTMP_PUBLISH_START key=%s gen=%llu\n",
                  stream_key_.to_string().c_str(),
@@ -403,9 +412,11 @@ bool RtmpSession::handle_publish(const RtmpMessage& msg, const std::vector<Amf0V
 }
 
 SessionFactory make_rtmp_session_factory(std::shared_ptr<PublishRegistry> registry,
-                                         MediaObserver observer) {
-    return [registry = std::move(registry), observer = std::move(observer)] {
-        return std::make_unique<RtmpSession>(*registry, observer);
+                                         MediaObserver observer,
+                                         PublishLifecycleObserver lifecycle_observer) {
+    return [registry = std::move(registry), observer = std::move(observer),
+            lifecycle_observer = std::move(lifecycle_observer)] {
+        return std::make_unique<RtmpSession>(*registry, observer, lifecycle_observer);
     };
 }
 

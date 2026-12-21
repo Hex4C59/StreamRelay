@@ -1,8 +1,11 @@
+#include "media/stream_hub.hpp"
 #include "net/server.hpp"
+#include "protocol/rtmp/chunk.hpp"
 #include "protocol/rtmp/registry.hpp"
 #include "protocol/rtmp/session.hpp"
 
 #include <charconv>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -64,7 +67,36 @@ int main(int argc, char** argv) {
     try {
         auto options = parse_options(argc, argv);
         auto registry = std::make_shared<streamrelay::rtmp::PublishRegistry>();
-        streamrelay::serve(options, streamrelay::rtmp::make_rtmp_session_factory(registry));
+        auto hub = std::make_shared<streamrelay::media::StreamHub>();
+
+        streamrelay::rtmp::MediaObserver media_observer =
+            [hub](const streamrelay::rtmp::StreamKey& key, std::uint64_t generation,
+                  const streamrelay::rtmp::RtmpMessage& msg) {
+                const auto* data = reinterpret_cast<const std::uint8_t*>(msg.payload.data());
+                const std::size_t size = msg.payload.size();
+                if (msg.type_id == streamrelay::rtmp::kMsgVideo) {
+                    (void)hub->on_video_tag(key.to_string(), generation, msg.timestamp, data, size);
+                } else if (msg.type_id == streamrelay::rtmp::kMsgAudio) {
+                    (void)hub->on_audio_tag(key.to_string(), generation, msg.timestamp, data, size);
+                } else if (msg.type_id == streamrelay::rtmp::kMsgDataAmf0) {
+                    (void)hub->on_metadata_tag(key.to_string(), generation, msg.timestamp, data,
+                                               size);
+                }
+            };
+
+        streamrelay::rtmp::PublishLifecycleObserver lifecycle_observer =
+            [hub](const streamrelay::rtmp::StreamKey& key, std::uint64_t generation, bool started) {
+                if (started) {
+                    (void)hub->on_publish_start(key.to_string(), generation);
+                } else {
+                    (void)hub->on_publish_stop(key.to_string(), generation);
+                }
+            };
+
+        streamrelay::serve(
+            options,
+            streamrelay::rtmp::make_rtmp_session_factory(registry, std::move(media_observer),
+                                                         std::move(lifecycle_observer)));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "START_FAILED " << error.what() << '\n';
