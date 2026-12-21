@@ -1,6 +1,6 @@
 # StreamRelay 仓库开发约束
 
-适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 只建立[工程基线](docs/baseline.md)，保留最小入口。M1.1 需另行确认提案。
+适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 [工程基线](docs/baseline.md)已验收。M1.1 仅在显式 `--echo` 时监听本机 TCP，见[启动与测试](README.md#在-linux-下编译和运行)。后续 RTMP 和 HTTP-FLV 单独提案。
 
 ## Spec + TDD
 

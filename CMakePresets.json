@@ -6,7 +6,7 @@
       "name": "base",
       "hidden": true,
       "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build-${presetName}",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "environment": {
         "GTest_ROOT": "${sourceDir}/.cache/googletest-1.17.0"
       },

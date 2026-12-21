@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)。服务仍是[工程骨架](README.md)，尚未监听端口，也没有配置加载或推拉流。
+**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)。M1.1 [本机 TCP 回显](README.md#在-linux-下编译和运行)已完成技术验证，待开发者验收。尚未接入 RTMP 或 HTTP-FLV。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　起草 M1.1 提案，确认范围、场景和关键设计后再编码。首轮验收只需要 Linux 回环连接，能复现一个客户端读得慢、另一个客户端仍能完整收发。到 M1.2 再引入 OBS，到 M1.4 开始用真实播放器看画面。
+**下一步**　复核 [M1.1 验证记录](openspec/changes/add-network-lifecycle/tasks.md#验证记录)。验收后准备 M1.2 推流接入提案。到 M1.4 再开始用真实播放器看画面。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -31,7 +31,7 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M1.1 网络与进程生命周期
 
-- [ ] 用 Linux C++17 建立主从 Reactor、非阻塞 socket、epoll ET、自定义 Buffer、有界跨线程队列、唤醒与连接超时。将骨架测试换为可控启动、就绪检查和正常停机测试。
+- [x] 用 Linux C++17 建立主从 Reactor、非阻塞 socket、epoll ET、自定义 Buffer、有界跨线程队列、唤醒与连接超时。将骨架测试换为可控启动、就绪检查和正常停机测试。
 - [ ] **验收**　用回环回显验证分段到达、粘包、短写、`EAGAIN` 后续传及慢连接隔离。交错执行跨线程关闭、超时取消和 fd 复用，旧回调不能关闭新连接。配置错误或端口占用须非零退出且不报就绪，正常停机后端口可再次绑定。
 
 ### M1.2 RTMP 推流接入

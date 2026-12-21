@@ -1,17 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(StreamRelay LANGUAGES CXX)
 
-add_executable(streamrelay src/main.cpp)
-set_target_properties(streamrelay PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED YES
-    CXX_EXTENSIONS NO
-)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
-    target_compile_options(streamrelay PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
+find_package(Threads REQUIRED)
 set(STREAMRELAY_SANITIZER "none" CACHE STRING "Instrumentation for StreamRelay targets")
 set_property(CACHE STREAMRELAY_SANITIZER PROPERTY STRINGS none asan-ubsan tsan)
 if(STREAMRELAY_SANITIZER STREQUAL "asan-ubsan")
@@ -22,14 +12,40 @@ elseif(NOT STREAMRELAY_SANITIZER STREQUAL "none")
     message(FATAL_ERROR "Unsupported STREAMRELAY_SANITIZER: ${STREAMRELAY_SANITIZER}")
 endif()
 
-if(NOT STREAMRELAY_SANITIZER STREQUAL "none")
-    target_compile_options(streamrelay PRIVATE
-        ${sanitizer_option} -fno-omit-frame-pointer -fno-sanitize-recover=all)
-    target_link_options(streamrelay PRIVATE ${sanitizer_option})
-endif()
+function(configure_target target)
+    set_target_properties(${target} PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    if(NOT STREAMRELAY_SANITIZER STREQUAL "none")
+        target_compile_options(${target} PRIVATE
+            ${sanitizer_option} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+        target_link_options(${target} PRIVATE ${sanitizer_option})
+    endif()
+endfunction()
+
+add_library(streamrelay_network STATIC src/net/server.cpp src/net/worker.cpp)
+target_include_directories(streamrelay_network PUBLIC src)
+target_link_libraries(streamrelay_network PUBLIC Threads::Threads)
+configure_target(streamrelay_network)
+
+add_executable(streamrelay src/main.cpp)
+target_link_libraries(streamrelay PRIVATE streamrelay_network)
+configure_target(streamrelay)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_test(NAME startup_smoke COMMAND streamrelay)
-    set_tests_properties(startup_smoke PROPERTIES TIMEOUT 5)
+    find_package(GTest 1.17.0 EXACT CONFIG REQUIRED)
+    include(GoogleTest)
+    add_executable(network_tests tests/network_test.cpp)
+    target_link_libraries(network_tests PRIVATE streamrelay_network GTest::gtest_main)
+    configure_target(network_tests)
+    gtest_discover_tests(network_tests PROPERTIES TIMEOUT 10)
+
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME process_lifecycle
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/process_test.py
+                $<TARGET_FILE:streamrelay> -v)
+    set_tests_properties(process_lifecycle PROPERTIES TIMEOUT 60)
 endif()
