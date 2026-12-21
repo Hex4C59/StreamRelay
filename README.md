@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M1.2 RTMP 推流接入已于 2026-12-21 验收并归档**　Linux 主程序提供显式 `--rtmp` 推流接入（简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥），尚无 H.264/AAC 解帧、GOP 缓存或 HTTP-FLV 播放出口。
+**M1.3 音视频解帧与 GOP 缓存已于 2026-12-21 验收并归档**　Linux 主程序已接入 `src/media/`（H.264/AAC 解包、只读共享 `MediaPacket`、有界 GOP 缓存、热流中途订阅与冷流限时等待），尚无 HTTP-FLV 播放出口。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [M1.2 验收记录](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [M1.3 验收记录](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
@@ -51,7 +51,7 @@ cmake --build build/server --parallel 4
 
 在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
 ## 目录与能力
 
@@ -59,7 +59,7 @@ cmake --build build/server --parallel 4
 | --- | --- |
 | `src/main.cpp`、`src/net/` | 启动参数、信号、主从 Reactor、非阻塞连接、Session 解耦与限时停机 |
 | `src/protocol/rtmp/` | 已实现简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥 |
-| `src/media/` | 计划实现统一 MediaPacket、只读负载共享、GOP 缓存和慢消费者保护 |
+| `src/media/` | 已实现统一只读 MediaPacket、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅与冷流限时等待；M2 补充内存池与慢读跳帧 |
 | `src/protocol/flv/` | 计划实现 HTTP Chunked 和 FLV Tag 封装，热流首帧目标 500 ms 级 |
 | `src/protocol/hls/` | 计划实现 MPEG-TS、内存切片和 M3U8 |
 | `src/cluster/` | 计划实现 Origin/Edge 按需回源与请求合并 |

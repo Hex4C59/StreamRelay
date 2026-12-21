@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)与 M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)均已验收并归档。尚未实现 H.264/AAC 解帧、GOP 缓存或 HTTP-FLV 播放出口。
+**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)与 M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)均已验收并归档。尚未实现 HTTP-FLV 播放出口。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M1.2 已归档（[验证记录](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)），准备 M1.3 音视频解帧与 GOP 缓存提案。到 M1.4 再开始用真实播放器看画面。
+**下一步**　M1.3 已归档（[验证记录](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)），准备 M1.4 HTTP-FLV 播放与慢读隔离提案，完成后即可用真实播放器看画面。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -41,8 +41,8 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M1.3 音视频与中途加入
 
-- [ ] 提取 H.264 的 SPS、PPS、NALU 和 AAC 配置及裸帧，生成只读共享的 `MediaPacket`。保存元数据、当前配置、最近的完整 GOP 和当前 GOP 快照，限制缓存字节数与时长。
-- [ ] **验收**　用已知帧序列核对时间戳、实际 IDR 和音视频配置。中途订阅先取配置，从最新 IDR 读到快照末包 N，再从 N+1 接实时包，无缺失或重复。配置切换、时间线断裂、重新发布和当前组超限时废弃不兼容缓存。没有可解码起点时限时等待。
+- [x] 提取 H.264 的 SPS、PPS、NALU 和 AAC 配置及裸帧，生成只读共享的 `MediaPacket`。保存元数据、当前配置、最近的完整 GOP 和当前 GOP 快照，限制缓存字节数与时长。
+- [x] **验收**　用已知帧序列核对时间戳、实际 IDR 和音视频配置。中途订阅先取配置，从最新 IDR 读到快照末包 N，再从 N+1 接实时包，无缺失或重复。配置切换、时间线断裂、重新发布和当前组超限时废弃不兼容缓存。没有可解码起点时限时等待。
 
 ### M1.4 HTTP-FLV 播放与慢读隔离
 

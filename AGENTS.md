@@ -1,6 +1,6 @@
 # StreamRelay 仓库开发约束
 
-适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 [工程基线](docs/baseline.md)、M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)与 M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)已验收并归档，当前主程序在显式 `--rtmp` 时监听本机 RTMP 推流，见[启动与测试](README.md#在-linux-下编译和运行)。后续音视频解帧、GOP 缓存和 HTTP-FLV 单独提案。
+适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 [工程基线](docs/baseline.md)、M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)与 M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)已验收并归档，当前主程序在显式 `--rtmp` 时接入 RTMP 推流并维护 H.264/AAC GOP 缓存，见[启动与测试](README.md#在-linux-下编译和运行)。后续 HTTP-FLV 播放单独提案。
 
 ## Spec + TDD
 
