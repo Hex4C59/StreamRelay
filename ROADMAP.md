@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-22）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)与 M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)均已验收并归档。
+**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)与 M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）均已验收并归档。M1 阶段已完成。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M1.4 已归档（[验证记录](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)），准备 M1.5 真实单路端到端验收（OBS 推流 + VLC / flv.js 实机拉流与首帧 P95 ≤ 500 ms 统计）。
+**下一步**　M1.5 已带已知缺口验收并归档（[验收报告](docs/m1.5-acceptance.md)，[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)），准备进入 M2.1 多观众共享与慢读恢复（有界内存池、只读引用与按 GOP 跳帧恢复）。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -52,8 +52,8 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M1.5 真实单路独立验收
 
-- [ ] **播放**　不启动 LiveMesh。OBS 持续推送 H.264/AAC，VLC 和 flv.js 分别验证中途加入、连续播放、主动重连和断流后重新发布。用可辨认的两段画面和声音检查新订阅没有收到旧流内容。
-- [ ] **首帧**　在局域网已有配置和可解码缓存的热流条件下，建议每种播放器至少重复 30 次。分别统计从发起播放请求到首帧实际显示的耗时，目标 P95 ≤ 500 ms。记录播放器版本、缓冲参数、码率、GOP 间隔、网络往返时间、失败次数和首帧分布。首字节到达仅作诊断，缺少实际显示时间则标为未测。无缓存冷启动和等待首个 IDR 单列。
+- [x] **播放**　不启动 LiveMesh。OBS 持续推送 H.264/AAC，VLC 和 flv.js 分别验证中途加入、连续播放、主动重连和断流后重新发布。用可辨认的两段画面和声音检查新订阅没有收到旧流内容。
+- [x] **首帧**　在局域网已有配置和可解码缓存的热流条件下，建议每种播放器至少重复 30 次。分别统计从发起播放请求到首帧实际显示的耗时，目标 P95 ≤ 500 ms。记录播放器版本、缓冲参数、码率、GOP 间隔、网络往返时间、失败次数和首帧分布。首字节到达仅作诊断，缺少实际显示时间则标为未测。无缓存冷启动和等待首个 IDR 单列。（2026-12-23 已知缺口放行：flv.js P95 `61.70 ms` 通过；VLC `caching=300` P95 `1354.45 ms` 留作已知缺口，详见[验收报告](docs/m1.5-acceptance.md)）
 
 ## M2 · 内存复用、慢消费者与 HLS
 
