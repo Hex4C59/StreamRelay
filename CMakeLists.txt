@@ -49,8 +49,15 @@ target_include_directories(streamrelay_media PUBLIC src)
 target_link_libraries(streamrelay_media PUBLIC Threads::Threads)
 configure_target(streamrelay_media)
 
+add_library(streamrelay_flv STATIC
+    src/protocol/flv/http_session.cpp
+    src/protocol/flv/muxer.cpp)
+target_include_directories(streamrelay_flv PUBLIC src)
+target_link_libraries(streamrelay_flv PUBLIC streamrelay_media streamrelay_rtmp streamrelay_network)
+configure_target(streamrelay_flv)
+
 add_executable(streamrelay src/main.cpp)
-target_link_libraries(streamrelay PRIVATE streamrelay_rtmp streamrelay_media)
+target_link_libraries(streamrelay PRIVATE streamrelay_flv streamrelay_rtmp streamrelay_media)
 configure_target(streamrelay)
 
 include(CTest)
@@ -71,6 +78,11 @@ if(BUILD_TESTING)
     target_link_libraries(media_tests PRIVATE streamrelay_media streamrelay_rtmp GTest::gtest_main)
     configure_target(media_tests)
     gtest_discover_tests(media_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(flv_tests tests/flv_test.cpp)
+    target_link_libraries(flv_tests PRIVATE streamrelay_flv GTest::gtest_main)
+    configure_target(flv_tests)
+    gtest_discover_tests(flv_tests PROPERTIES TIMEOUT 10)
 
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle

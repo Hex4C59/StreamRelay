@@ -18,6 +18,8 @@ namespace streamrelay::media {
 
 using PacketCallback = std::function<void(const MediaPacket&)>;
 using StreamEndCallback = std::function<void(std::uint64_t generation)>;
+using ReadyCallback = std::function<void(std::uint64_t generation)>;
+using TimeoutCallback = std::function<void()>;
 
 enum class SubscribeStatus : std::uint8_t {
     kSubscribed = 0,
@@ -30,6 +32,19 @@ struct SubscribeResult {
     std::uint64_t subscriber_id = 0;
     std::uint64_t generation = 0;
     std::uint64_t snapshot_last_sequence = 0;
+};
+
+enum class AsyncSubscribeStatus : std::uint8_t {
+    kSubscribed = 0,
+    kWaiting = 1,
+    kNotFound = 2,
+    kStreamEnded = 3,
+};
+
+struct AsyncSubscribeResult {
+    AsyncSubscribeStatus status = AsyncSubscribeStatus::kNotFound;
+    std::uint64_t subscriber_id = 0;
+    std::uint64_t generation = 0;
 };
 
 struct StreamHubConfig {
@@ -57,19 +72,31 @@ public:
                               StreamEndCallback on_end = {});
     SubscribeResult subscribe(const std::string& stream_key, PacketCallback on_packet,
                               StreamEndCallback on_end, std::chrono::milliseconds wait_timeout);
+
+    AsyncSubscribeResult subscribe_async(const std::string& stream_key, ReadyCallback on_ready,
+                                         PacketCallback on_packet, StreamEndCallback on_end,
+                                         TimeoutCallback on_timeout,
+                                         std::chrono::milliseconds wait_timeout);
+    std::size_t sweep_expired_waiters();
+
     void unsubscribe(const std::string& stream_key, std::uint64_t subscriber_id);
 
     bool is_stream_ready(const std::string& stream_key) const;
+    bool is_stream_active(const std::string& stream_key) const;
     std::size_t subscriber_count(const std::string& stream_key) const;
+    std::size_t waiter_count(const std::string& stream_key) const;
 
 private:
     struct StreamState;
     struct SubscriberState;
+    struct WaiterState;
 
     std::shared_ptr<StreamState> get_or_create_stream(const std::string& stream_key);
     std::shared_ptr<StreamState> find_stream(const std::string& stream_key) const;
     bool push_locked_and_fanout(const std::shared_ptr<StreamState>& stream,
                                 std::uint64_t generation, MediaPacket packet);
+    void promote_waiters_locked(const std::shared_ptr<StreamState>& stream,
+                                std::vector<std::pair<std::shared_ptr<SubscriberState>, GopSnapshot>>& promoted);
     void deliver_snapshot_and_drain(const std::shared_ptr<StreamState>& stream,
                                     const std::shared_ptr<SubscriberState>& sub,
                                     const GopSnapshot& snapshot);

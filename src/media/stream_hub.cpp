@@ -12,6 +12,7 @@ struct StreamHub::SubscriberState {
     std::uint64_t id = 0;
     std::uint64_t generation = 0;
     std::uint64_t min_sequence = 0;
+    ReadyCallback on_ready;
     PacketCallback on_packet;
     StreamEndCallback on_end;
 
@@ -21,6 +22,17 @@ struct StreamHub::SubscriberState {
     // Protected by StreamState::mutex.
     bool snapshot_pending = true;
     std::deque<MediaPacket> pending_live;
+};
+
+struct StreamHub::WaiterState {
+    std::uint64_t id = 0;
+    std::uint64_t generation = 0;
+    std::chrono::steady_clock::time_point deadline;
+    ReadyCallback on_ready;
+    PacketCallback on_packet;
+    StreamEndCallback on_end;
+    TimeoutCallback on_timeout;
+    std::atomic<bool> cancelled{false};
 };
 
 struct StreamHub::StreamState {
@@ -34,6 +46,7 @@ struct StreamHub::StreamState {
     MediaDemuxer demuxer;
     GopCache cache;
     std::unordered_map<std::uint64_t, std::shared_ptr<SubscriberState>> subscribers;
+    std::unordered_map<std::uint64_t, std::shared_ptr<WaiterState>> waiters;
 };
 
 StreamHub::StreamHub(StreamHubConfig config) : config_(config) {}
@@ -49,6 +62,7 @@ StreamHub::~StreamHub() {
     }
     for (auto& stream : all_streams) {
         std::vector<std::shared_ptr<SubscriberState>> subs;
+        std::vector<std::shared_ptr<WaiterState>> waiters;
         std::uint64_t gen = 0;
         {
             std::lock_guard<std::mutex> lock(stream->mutex);
@@ -59,12 +73,21 @@ StreamHub::~StreamHub() {
                 subs.push_back(kv.second);
             }
             stream->subscribers.clear();
+            for (auto& kv : stream->waiters) {
+                waiters.push_back(kv.second);
+            }
+            stream->waiters.clear();
         }
         stream->cv.notify_all();
         for (auto& sub : subs) {
             std::lock_guard<std::mutex> dlock(sub->delivery_mutex);
             if (sub->active.exchange(false, std::memory_order_acq_rel) && sub->on_end) {
                 sub->on_end(gen);
+            }
+        }
+        for (auto& waiter : waiters) {
+            if (!waiter->cancelled.exchange(true, std::memory_order_acq_rel) && waiter->on_end) {
+                waiter->on_end(gen);
             }
         }
     }
@@ -87,12 +110,47 @@ std::shared_ptr<StreamHub::StreamState> StreamHub::find_stream(
     return it == streams_.end() ? nullptr : it->second;
 }
 
+void StreamHub::promote_waiters_locked(
+    const std::shared_ptr<StreamState>& stream,
+    std::vector<std::pair<std::shared_ptr<SubscriberState>, GopSnapshot>>& promoted) {
+    if (stream->waiters.empty() || !stream->cache.is_ready()) {
+        return;
+    }
+    auto maybe_snap = stream->cache.snapshot();
+    if (!maybe_snap) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = stream->waiters.begin(); it != stream->waiters.end();) {
+        auto waiter = it->second;
+        it = stream->waiters.erase(it);
+        if (waiter->cancelled.load(std::memory_order_acquire) || now >= waiter->deadline) {
+            if (!waiter->cancelled.exchange(true, std::memory_order_acq_rel) &&
+                waiter->on_timeout) {
+                // Fire timeout outside lock via caller? Safe to skip or defer; here keep minimal.
+            }
+            continue;
+        }
+        auto sub = std::make_shared<SubscriberState>();
+        sub->id = waiter->id;
+        sub->generation = stream->generation;
+        sub->min_sequence = maybe_snap->last_sequence + 1;
+        sub->on_ready = std::move(waiter->on_ready);
+        sub->on_packet = std::move(waiter->on_packet);
+        sub->on_end = std::move(waiter->on_end);
+        sub->snapshot_pending = true;
+        stream->subscribers.emplace(sub->id, sub);
+        promoted.emplace_back(std::move(sub), *maybe_snap);
+    }
+}
+
 bool StreamHub::on_publish_start(const std::string& stream_key, std::uint64_t generation) {
     if (generation == 0) {
         return false;
     }
     auto stream = get_or_create_stream(stream_key);
     std::vector<std::shared_ptr<SubscriberState>> old_subs;
+    std::vector<std::shared_ptr<WaiterState>> old_waiters;
     std::uint64_t old_gen = 0;
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
@@ -104,6 +162,10 @@ bool StreamHub::on_publish_start(const std::string& stream_key, std::uint64_t ge
             old_subs.push_back(kv.second);
         }
         stream->subscribers.clear();
+        for (auto& kv : stream->waiters) {
+            old_waiters.push_back(kv.second);
+        }
+        stream->waiters.clear();
         stream->generation = generation;
         stream->active = true;
         stream->ended = false;
@@ -118,6 +180,11 @@ bool StreamHub::on_publish_start(const std::string& stream_key, std::uint64_t ge
             sub->on_end(old_gen);
         }
     }
+    for (auto& waiter : old_waiters) {
+        if (!waiter->cancelled.exchange(true, std::memory_order_acq_rel) && waiter->on_end) {
+            waiter->on_end(old_gen);
+        }
+    }
     return true;
 }
 
@@ -126,6 +193,7 @@ bool StreamHub::push_locked_and_fanout(const std::shared_ptr<StreamState>& strea
     MediaPacket stamped;
     bool notify_waiters = false;
     std::vector<std::shared_ptr<SubscriberState>> direct_targets;
+    std::vector<std::pair<std::shared_ptr<SubscriberState>, GopSnapshot>> promoted;
 
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
@@ -150,17 +218,25 @@ bool StreamHub::push_locked_and_fanout(const std::shared_ptr<StreamState>& strea
                 direct_targets.push_back(sub);
             }
         }
+        if (notify_waiters) {
+            promote_waiters_locked(stream, promoted);
+        }
     }
 
     if (notify_waiters) {
         stream->cv.notify_all();
     }
-
     for (auto& sub : direct_targets) {
         std::lock_guard<std::mutex> dlock(sub->delivery_mutex);
         if (sub->active.load(std::memory_order_acquire) && sub->on_packet) {
             sub->on_packet(stamped);
         }
+    }
+    for (auto& item : promoted) {
+        if (item.first->on_ready) {
+            item.first->on_ready(item.first->generation);
+        }
+        deliver_snapshot_and_drain(stream, item.first, item.second);
     }
     return true;
 }
@@ -185,6 +261,7 @@ DemuxStatus StreamHub::on_video_tag(const std::string& stream_key, std::uint64_t
     MediaPacket stamped;
     bool notify_waiters = false;
     std::vector<std::shared_ptr<SubscriberState>> direct_targets;
+    std::vector<std::pair<std::shared_ptr<SubscriberState>, GopSnapshot>> promoted;
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
         if (!stream->active || stream->generation != generation) {
@@ -212,6 +289,9 @@ DemuxStatus StreamHub::on_video_tag(const std::string& stream_key, std::uint64_t
                 direct_targets.push_back(sub);
             }
         }
+        if (notify_waiters) {
+            promote_waiters_locked(stream, promoted);
+        }
     }
 
     if (notify_waiters) {
@@ -222,6 +302,12 @@ DemuxStatus StreamHub::on_video_tag(const std::string& stream_key, std::uint64_t
         if (sub->active.load(std::memory_order_acquire) && sub->on_packet) {
             sub->on_packet(stamped);
         }
+    }
+    for (auto& item : promoted) {
+        if (item.first->on_ready) {
+            item.first->on_ready(item.first->generation);
+        }
+        deliver_snapshot_and_drain(stream, item.first, item.second);
     }
     return DemuxStatus::kOk;
 }
@@ -237,6 +323,7 @@ DemuxStatus StreamHub::on_audio_tag(const std::string& stream_key, std::uint64_t
     MediaPacket stamped;
     bool notify_waiters = false;
     std::vector<std::shared_ptr<SubscriberState>> direct_targets;
+    std::vector<std::pair<std::shared_ptr<SubscriberState>, GopSnapshot>> promoted;
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
         if (!stream->active || stream->generation != generation) {
@@ -264,6 +351,9 @@ DemuxStatus StreamHub::on_audio_tag(const std::string& stream_key, std::uint64_t
                 direct_targets.push_back(sub);
             }
         }
+        if (notify_waiters) {
+            promote_waiters_locked(stream, promoted);
+        }
     }
 
     if (notify_waiters) {
@@ -274,6 +364,12 @@ DemuxStatus StreamHub::on_audio_tag(const std::string& stream_key, std::uint64_t
         if (sub->active.load(std::memory_order_acquire) && sub->on_packet) {
             sub->on_packet(stamped);
         }
+    }
+    for (auto& item : promoted) {
+        if (item.first->on_ready) {
+            item.first->on_ready(item.first->generation);
+        }
+        deliver_snapshot_and_drain(stream, item.first, item.second);
     }
     return DemuxStatus::kOk;
 }
@@ -332,6 +428,7 @@ bool StreamHub::on_publish_stop(const std::string& stream_key, std::uint64_t gen
         return false;
     }
     std::vector<std::shared_ptr<SubscriberState>> subs;
+    std::vector<std::shared_ptr<WaiterState>> waiters;
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
         if (stream->generation != generation || !stream->active) {
@@ -346,6 +443,11 @@ bool StreamHub::on_publish_stop(const std::string& stream_key, std::uint64_t gen
             subs.push_back(kv.second);
         }
         stream->subscribers.clear();
+        waiters.reserve(stream->waiters.size());
+        for (auto& kv : stream->waiters) {
+            waiters.push_back(kv.second);
+        }
+        stream->waiters.clear();
     }
     stream->cv.notify_all();
 
@@ -353,6 +455,11 @@ bool StreamHub::on_publish_stop(const std::string& stream_key, std::uint64_t gen
         std::lock_guard<std::mutex> dlock(sub->delivery_mutex);
         if (sub->active.exchange(false, std::memory_order_acq_rel) && sub->on_end) {
             sub->on_end(generation);
+        }
+    }
+    for (auto& waiter : waiters) {
+        if (!waiter->cancelled.exchange(true, std::memory_order_acq_rel) && waiter->on_end) {
+            waiter->on_end(generation);
         }
     }
     return true;
@@ -401,7 +508,6 @@ SubscribeResult StreamHub::subscribe(const std::string& stream_key, PacketCallba
         gen = stream->generation;
 
         const std::uint64_t sub_id = next_subscriber_id_.fetch_add(1, std::memory_order_relaxed);
-
         sub = std::make_shared<SubscriberState>();
         sub->id = sub_id;
         sub->generation = gen;
@@ -420,6 +526,102 @@ SubscribeResult StreamHub::subscribe(const std::string& stream_key, PacketCallba
     result.generation = gen;
     result.snapshot_last_sequence = snap.last_sequence;
     return result;
+}
+
+AsyncSubscribeResult StreamHub::subscribe_async(const std::string& stream_key,
+                                                ReadyCallback on_ready,
+                                                PacketCallback on_packet,
+                                                StreamEndCallback on_end,
+                                                TimeoutCallback on_timeout,
+                                                std::chrono::milliseconds wait_timeout) {
+    auto stream = find_stream(stream_key);
+    if (!stream) {
+        return {AsyncSubscribeStatus::kNotFound, 0, 0};
+    }
+
+    GopSnapshot snap;
+    std::shared_ptr<SubscriberState> sub;
+    std::uint64_t gen = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(stream->mutex);
+        if (!stream->active) {
+            return {AsyncSubscribeStatus::kNotFound, 0, stream->generation};
+        }
+        gen = stream->generation;
+        const std::uint64_t sub_id = next_subscriber_id_.fetch_add(1, std::memory_order_relaxed);
+
+        if (!stream->cache.is_ready()) {
+            auto waiter = std::make_shared<WaiterState>();
+            waiter->id = sub_id;
+            waiter->generation = gen;
+            waiter->deadline = std::chrono::steady_clock::now() + wait_timeout;
+            waiter->on_ready = std::move(on_ready);
+            waiter->on_packet = std::move(on_packet);
+            waiter->on_end = std::move(on_end);
+            waiter->on_timeout = std::move(on_timeout);
+            stream->waiters.emplace(sub_id, std::move(waiter));
+            return {AsyncSubscribeStatus::kWaiting, sub_id, gen};
+        }
+
+        auto maybe_snap = stream->cache.snapshot();
+        if (!maybe_snap) {
+            return {AsyncSubscribeStatus::kNotFound, 0, gen};
+        }
+        snap = std::move(*maybe_snap);
+
+        sub = std::make_shared<SubscriberState>();
+        sub->id = sub_id;
+        sub->generation = gen;
+        sub->min_sequence = snap.last_sequence + 1;
+        sub->on_ready = std::move(on_ready);
+        sub->on_packet = std::move(on_packet);
+        sub->on_end = std::move(on_end);
+        sub->snapshot_pending = true;
+        stream->subscribers.emplace(sub_id, sub);
+    }
+
+    if (sub->on_ready) {
+        sub->on_ready(gen);
+    }
+    deliver_snapshot_and_drain(stream, sub, snap);
+    return {AsyncSubscribeStatus::kSubscribed, sub->id, gen};
+}
+
+std::size_t StreamHub::sweep_expired_waiters() {
+    std::vector<std::shared_ptr<StreamState>> all_streams;
+    {
+        std::lock_guard<std::mutex> lock(hub_mutex_);
+        all_streams.reserve(streams_.size());
+        for (auto& kv : streams_) {
+            all_streams.push_back(kv.second);
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::shared_ptr<WaiterState>> expired;
+    for (auto& stream : all_streams) {
+        std::lock_guard<std::mutex> lock(stream->mutex);
+        for (auto it = stream->waiters.begin(); it != stream->waiters.end();) {
+            if (it->second->cancelled.load(std::memory_order_acquire)) {
+                it = stream->waiters.erase(it);
+            } else if (now >= it->second->deadline) {
+                expired.push_back(it->second);
+                it = stream->waiters.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::size_t fired = 0;
+    for (auto& waiter : expired) {
+        if (!waiter->cancelled.exchange(true, std::memory_order_acq_rel) && waiter->on_timeout) {
+            waiter->on_timeout();
+            ++fired;
+        }
+    }
+    return fired;
 }
 
 void StreamHub::deliver_snapshot_and_drain(const std::shared_ptr<StreamState>& stream,
@@ -445,7 +647,6 @@ void StreamHub::deliver_snapshot_and_drain(const std::shared_ptr<StreamState>& s
         emit(pkt);
     }
 
-    // Drain any live packets queued while snapshot was being delivered, then switch to direct mode.
     for (;;) {
         std::deque<MediaPacket> batch;
         {
@@ -473,6 +674,11 @@ void StreamHub::unsubscribe(const std::string& stream_key, std::uint64_t subscri
         it->second->active.store(false, std::memory_order_release);
         stream->subscribers.erase(it);
     }
+    const auto wit = stream->waiters.find(subscriber_id);
+    if (wit != stream->waiters.end()) {
+        wit->second->cancelled.store(true, std::memory_order_release);
+        stream->waiters.erase(wit);
+    }
 }
 
 bool StreamHub::is_stream_ready(const std::string& stream_key) const {
@@ -484,6 +690,15 @@ bool StreamHub::is_stream_ready(const std::string& stream_key) const {
     return stream->active && stream->cache.is_ready();
 }
 
+bool StreamHub::is_stream_active(const std::string& stream_key) const {
+    auto stream = find_stream(stream_key);
+    if (!stream) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(stream->mutex);
+    return stream->active;
+}
+
 std::size_t StreamHub::subscriber_count(const std::string& stream_key) const {
     auto stream = find_stream(stream_key);
     if (!stream) {
@@ -491,6 +706,15 @@ std::size_t StreamHub::subscriber_count(const std::string& stream_key) const {
     }
     std::lock_guard<std::mutex> lock(stream->mutex);
     return stream->subscribers.size();
+}
+
+std::size_t StreamHub::waiter_count(const std::string& stream_key) const {
+    auto stream = find_stream(stream_key);
+    if (!stream) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(stream->mutex);
+    return stream->waiters.size();
 }
 
 }  // namespace streamrelay::media

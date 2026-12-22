@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M1.3 音视频解帧与 GOP 缓存已于 2026-12-21 验收并归档**　Linux 主程序已接入 `src/media/`（H.264/AAC 解包、只读共享 `MediaPacket`、有界 GOP 缓存、热流中途订阅与冷流限时等待），尚无 HTTP-FLV 播放出口。
+**M1.4 HTTP-FLV 播放与慢读隔离实现完成，待 Linux/WSL 四套预设复测与验收**　Linux 主程序支持显式 `--rtmp` 推流接入、H.264/AAC 解帧与 GOP 缓存，以及 HTTP/1.1 Chunked FLV 播放出口（含慢读硬上限/写超时隔离）。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [M1.3 验收记录](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [M1.4 提案](openspec/changes/add-http-flv-playback/proposal.md)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
@@ -17,17 +17,23 @@ bash tools/prepare_googletest.sh
 cmake --preset debug
 cmake --build --preset debug --parallel 4
 ctest --preset debug
-./build/debug/streamrelay --rtmp --port 1935
+./build/debug/streamrelay --rtmp --port 1935 --http-port 8080
 ```
 
-等待唯一一行 `READY rtmp://127.0.0.1:<实际端口>`。随后可使用 OBS Studio 向 `rtmp://127.0.0.1:1935/live`（流密钥如 `demo`）推流。按 Ctrl+C 或向该进程发 SIGTERM 停止，退出码为 0。再指定刚才的端口即可重启。启动失败时检查标准错误，无需手动清理端口。
+等待唯一一行 `READY`，依次包含 RTMP 推流回环地址（默认端口 `1935`）和 HTTP-FLV 播放回环地址（默认端口 `8080`）。随后：
+
+- **RTMP 推流（OBS Studio）**：选择自定义 RTMP 服务，地址指向本机回环 `1935` 端口的 `/live` 应用，推流码填 `demo`（可带查询参数如 `demo?token=xxx`，日志自动脱敏）。
+- **HTTP-FLV 播放（VLC / flv.js）**：使用 HTTP 协议请求本机回环 `8080` 端口的 `/live/demo.flv`（与推流共享规范化流键 `__defaultVhost__/live/demo`；查询参数与 `.flv` 后缀不影响流键匹配）。
+- **支持编码**：视频 H.264（AVC），音频 AAC（含 `AudioSpecificConfig` 与裸帧）。
+
+按 Ctrl+C 或向该进程发 SIGTERM 停止，退出码为 0。再指定刚才的端口即可重启。启动失败时检查标准错误，无需手动清理端口。
 
 将 `debug` 换成 `release`、`asan-ubsan` 或 `tsan` 可独立复测。后两套需要 Clang 及对应运行库。只构建服务时可使用 CMake 3.16+，无需测试工具。
 
 ```sh
 cmake -S . -B build/server -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build/server --parallel 4
-./build/server/streamrelay --rtmp --workers 1 --port 0
+./build/server/streamrelay --rtmp --workers 2 --port 0 --http-port 0
 ```
 
 ## 启动参数
@@ -36,30 +42,43 @@ cmake --build build/server --parallel 4
 
 | 参数 | 范围 | 默认值 |
 | --- | --- | --- |
-| `--port` | 0 至 65535，0 自动分配 | 1935 |
+| `--port` | 0 至 65535，0 自动分配（RTMP 推流端口） | 1935 |
+| `--http-port` | 0 至 65535，0 自动分配（HTTP-FLV 播放端口） | 8080 |
 | `--workers` | 1 至 32 | 2 |
 | `--idle-timeout-ms` | 1 至 3600000 | 30000 |
 | `--write-timeout-ms` | 1 至 3600000 | 5000 |
+
+## 对端错误与断流行为
+
+| 场景 | 对端实际看到的结果 |
+| --- | --- |
+| 重复同流键推流 | 第二路收到 `NetStream.Publish.BadName` 并断开，原发布者不受影响 |
+| 请求不存在的流（无活跃发布者） | HTTP `404 Not Found` 并关闭连接 |
+| 冷流等待超时（发布中但无配置/IDR） | 非阻塞等待最长 5 秒后返回 HTTP `504 Gateway Timeout` 并关闭连接 |
+| 非法请求 / 路径穿越 / 超长头 | HTTP `400 Bad Request`（非 GET/OPTIONS 返回 `405 Method Not Allowed`）并关闭连接 |
+| CORS 预检 `OPTIONS` | HTTP `204 No Content`（含 `Access-Control-Allow-Origin: *`） |
+| 推流正常结束 | 观众收到 HTTP Chunked 终止块 `0\r\n\r\n` 后干净关闭 |
+| 观众停读（慢连接） | 超过单连接 `2 MiB` 发送队列硬上限或 `write-timeout-ms` 时仅断开该观众，发布者与正常观众不受影响 |
 
 ### 正常停机与资源上限
 
 收到 SIGINT 或 SIGTERM 后停止接入和读取，只发送已经进入待发队列的内容。标准错误显示 `DRAINING`。所有工作线程共用首次停机起算的 2 秒期限，队列空即提前关闭。到期仍无法发送时报告 `drain_timeout`，放弃余量并正常退出。重复信号不会延长等待。
 
-接入上限为 256 条，含待交接连接。每个工作线程普通任务最多 64 项，关闭和停机独立处理。单连接输出上限 256 KiB；RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
+接入上限为 256 条，含待交接连接。每个工作线程普通任务最多 64 项、跨线程定向出站任务最多 2048 项。RTMP 连接输出上限 256 KiB，HTTP-FLV 播放连接输出上限 2 MiB；HTTP 请求头上限 8 KiB。RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
 
 ## 准备单元测试环境
 
 在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
 ## 目录与能力
 
 | 模块 | 当前职责或计划 |
 | --- | --- |
-| `src/main.cpp`、`src/net/` | 启动参数、信号、主从 Reactor、非阻塞连接、Session 解耦与限时停机 |
+| `src/main.cpp`、`src/net/` | 启动参数、信号、双监听主从 Reactor、非阻塞连接、跨线程定向投递与限时停机 |
 | `src/protocol/rtmp/` | 已实现简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥 |
-| `src/media/` | 已实现统一只读 MediaPacket、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅与冷流限时等待；M2 补充内存池与慢读跳帧 |
-| `src/protocol/flv/` | 计划实现 HTTP Chunked 和 FLV Tag 封装，热流首帧目标 500 ms 级 |
+| `src/media/` | 已实现统一只读 MediaPacket、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅与非阻塞冷流等待；M2 补充内存池与慢读跳帧 |
+| `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked、FLV Header/Tag/PreviousTagSize 封装、最小请求解析与慢读硬上限/写超时隔离 |
 | `src/protocol/hls/` | 计划实现 MPEG-TS、内存切片和 M3U8 |
 | `src/cluster/` | 计划实现 Origin/Edge 按需回源与请求合并 |

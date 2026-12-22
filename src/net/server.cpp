@@ -3,26 +3,25 @@
 #include "fd.hpp"
 #include "worker.hpp"
 
+#include <array>
 #include <cstdio>
 #include <memory>
 #include <vector>
 
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <sys/stat.h>
 #include <signal.h>
-#include <sys/signalfd.h>
 #include <stdexcept>
 #include <string>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 namespace streamrelay {
 
 namespace {
 
 void prepare_diagnostics() {
-    // Reopen a pipe with its own file description. F_SETFL on inherited stderr
-    // would also change the parent process's flags.
     struct stat info{};
     if (fstat(STDERR_FILENO, &info) == 0 && S_ISFIFO(info.st_mode)) {
         Fd pipe(checked(open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC),
@@ -34,9 +33,27 @@ void prepare_diagnostics() {
     }
 }
 
+Fd bind_loopback(std::uint16_t port, std::uint16_t& bound_port, const char* label) {
+    Fd listener(checked(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), label));
+    const int reuse = 1;
+    checked(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), "reuse");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    auto* address = reinterpret_cast<sockaddr*>(&addr);
+    checked(bind(listener.get(), address, sizeof(addr)), "bind");
+    checked(listen(listener.get(), SOMAXCONN), "listen");
+    socklen_t length = sizeof(addr);
+    checked(getsockname(listener.get(), address, &length), "getsockname");
+    bound_port = ntohs(addr.sin_port);
+    return listener;
+}
+
 }  // namespace
 
-void serve(const Options& options, SessionFactory factory) {
+void serve(const Options& options, SessionFactory factory, SessionFactory http_factory,
+           TickCallback on_tick) {
     prepare_diagnostics();
     sigset_t mask;
     sigemptyset(&mask);
@@ -44,78 +61,114 @@ void serve(const Options& options, SessionFactory factory) {
     sigaddset(&mask, SIGINT);
     checked(sigprocmask(SIG_BLOCK, &mask, nullptr), "block signals");
     Fd signals(checked(signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK), "signalfd"));
-    Fd listener(checked(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), "socket"));
-    const int reuse = 1;
-    checked(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), "reuse");
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(options.port);
-    auto* address = reinterpret_cast<sockaddr*>(&addr);
-    checked(bind(listener.get(), address, sizeof(addr)), "bind");
-    checked(listen(listener.get(), SOMAXCONN), "listen");
-    socklen_t length = sizeof(addr);
-    checked(getsockname(listener.get(), address, &length), "getsockname");
+
+    std::uint16_t rtmp_port = 0;
+    Fd listener = bind_loopback(options.port, rtmp_port, "socket");
+
+    std::uint16_t http_port = 0;
+    Fd http_listener;
+    if (options.enable_http) {
+        http_listener = bind_loopback(options.http_port, http_port, "http socket");
+    }
 
     Fd poller(checked(epoll_create1(EPOLL_CLOEXEC), "epoll_create1"));
     watch(poller.get(), EPOLL_CTL_ADD, listener.get(), EPOLLIN, 1);
     watch(poller.get(), EPOLL_CTL_ADD, signals.get(), EPOLLIN, 2);
+    if (options.enable_http) {
+        watch(poller.get(), EPOLL_CTL_ADD, http_listener.get(), EPOLLIN, 3);
+    }
+
     Slots slots;
     Shutdown shutdown;
     std::vector<std::unique_ptr<Worker>> workers;
     for (int i = 0; i < options.workers; ++i) {
         try {
-            workers.push_back(std::make_unique<Worker>(options, slots, shutdown, factory));
+            workers.push_back(std::make_unique<Worker>(
+                options, slots, shutdown, factory, http_factory, i == 0 ? on_tick : TickCallback{}));
         } catch (const std::exception& error) {
-            // Release descriptors before formatting the failure (including EMFILE).
             listener = Fd{};
+            http_listener = Fd{};
             workers.clear();
             throw std::runtime_error("worker " + std::to_string(i) + ": " + error.what());
         }
     }
-    std::printf("READY %s://127.0.0.1:%d\n", options.ready_scheme.c_str(), ntohs(addr.sin_port));
+
+    constexpr const char* kLoopbackHost = "127.0.0.1";
+    constexpr const char* kSchemeSep = "://";
+    if (options.enable_http) {
+        std::printf("READY %s%s%s:%d %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep,
+                    kLoopbackHost, rtmp_port, "http", kSchemeSep, kLoopbackHost, http_port);
+    } else {
+        std::printf("READY %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep, kLoopbackHost,
+                    rtmp_port);
+    }
     std::fflush(stdout);
 
     std::size_t next = 0;
     bool more = false;
-    for (;;) {
-        epoll_event event{};
-        const int n = epoll_wait(poller.get(), &event, 1, more ? 0 : -1);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        checked(n, "listener wait");
-        if (n && event.data.u64 == 2) {
-            shutdown.request();
-            listener = Fd{};
-            for (auto& worker : workers) {
-                worker->wake_for_stop();
-            }
-            std::fputs("DRAINING\n", stderr);
-            return;
-        }
-        more = true;
+    const auto accept_from = [&](Fd& lfd, std::uint8_t kind) {
         for (int i = 0; i < 32; ++i) {
-            Fd client(accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+            Fd client(accept4(lfd.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
             if (client.get() < 0) {
                 if (errno == EAGAIN) {
-                    more = false;
-                    break;
+                    return false;
                 }
                 if (errno == EINTR || errno == ECONNABORTED) {
                     continue;
                 }
                 checked(-1, "accept4");
             }
-            // Bound kernel buffering too, so a stopped reader cannot hide a user-space backlog.
             const int send_buffer = 32768;
-            if (setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)) < 0) {
+            if (setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                           sizeof(send_buffer)) < 0) {
                 std::perror("SO_SNDBUF");
                 continue;
             }
-            workers[next]->submit(std::move(client));
+            workers[next]->submit(std::move(client), kind);
             next = (next + 1) % workers.size();
         }
+        return true;
+    };
+
+    for (;;) {
+        std::array<epoll_event, 4> events{};
+        const int n = epoll_wait(poller.get(), events.data(), events.size(), more ? 0 : -1);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        checked(n, "listener wait");
+        bool has_more = false;
+        for (int i = 0; i < n; ++i) {
+            const auto tag = events[i].data.u64;
+            if (tag == 2) {
+                shutdown.request();
+                listener = Fd{};
+                http_listener = Fd{};
+                for (auto& worker : workers) {
+                    worker->wake_for_stop();
+                }
+                std::fputs("DRAINING\n", stderr);
+                return;
+            }
+            if (tag == 1) {
+                if (accept_from(listener, 0)) {
+                    has_more = true;
+                }
+            } else if (tag == 3 && options.enable_http) {
+                if (accept_from(http_listener, 1)) {
+                    has_more = true;
+                }
+            }
+        }
+        if (n == 0 && more) {
+            if (accept_from(listener, 0)) {
+                has_more = true;
+            }
+            if (options.enable_http && accept_from(http_listener, 1)) {
+                has_more = true;
+            }
+        }
+        more = has_more;
     }
 }
 

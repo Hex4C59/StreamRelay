@@ -4,16 +4,27 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <utility>
 
 namespace streamrelay {
+
+constexpr std::size_t kMaxOutboundTasks = 2048;
+
+struct OutboundTask {
+    ConnectionId id = 0;
+    std::string data;
+    bool close_after = false;
+};
 
 class Inbox {
 public:
     struct Batch {
         std::deque<Connection> incoming;
+        std::deque<OutboundTask> outbound;
         std::array<ConnectionId, kCapacity> closing{};
     };
 
@@ -23,6 +34,15 @@ public:
             return false;
         }
         batch_.incoming.emplace_back(std::move(client));
+        return true;
+    }
+
+    bool post_outbound(OutboundTask task) {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || batch_.outbound.size() >= kMaxOutboundTasks) {
+            return false;
+        }
+        batch_.outbound.emplace_back(std::move(task));
         return true;
     }
 

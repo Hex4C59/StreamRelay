@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -18,15 +19,21 @@ namespace streamrelay {
 
 constexpr std::size_t kInputLimit = 64 * 1024;
 constexpr std::size_t kOutputLimit = 256 * 1024;
+constexpr std::size_t kHttpOutputLimit = 2 * 1024 * 1024;
 
 constexpr std::size_t kIoBudget = 64 * 1024;
 
 struct Connection {
-    explicit Connection(Fd socket, Slots::Lease slot = {})
-        : fd(std::move(socket)), lease(std::move(slot)) {}
+    explicit Connection(Fd socket, Slots::Lease slot = {},
+                        std::size_t output_limit = kOutputLimit,
+                        std::uint8_t kind = 0)
+        : fd(std::move(socket)),
+          lease(std::move(slot)),
+          output(output_limit),
+          listener_kind(kind) {}
 
     Connection(Connection&&) noexcept = default;
-    Connection& operator=(Connection&&) noexcept = default;
+    Connection& operator=(Connection&&) noexcept = delete;
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
@@ -42,8 +49,9 @@ struct Connection {
     Fd fd;
     Slots::Lease lease;
     Deadlines deadlines;
-    Buffer output{kOutputLimit};
+    Buffer output;
     std::unique_ptr<Session> session;
+    std::uint8_t listener_kind = 0;
     std::uint32_t pending = 0;
     bool blocked = false;
     bool eof = false;

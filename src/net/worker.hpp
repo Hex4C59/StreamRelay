@@ -7,9 +7,10 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace streamrelay {
 
@@ -27,19 +28,32 @@ private:
     std::atomic<Time> deadline_{Time::max()};
 };
 
+struct WorkerDispatch {
+    explicit WorkerDispatch(int wake_fd) : wake_fd_(wake_fd) {}
+
+    Inbox inbox;
+    std::mutex wake_mutex;
+    int wake_fd_ = -1;
+
+    void notify();
+    void detach();
+};
+
 class Worker {
 public:
     Worker(const Options& options, Slots& slots, Shutdown& shutdown,
-           SessionFactory factory = make_echo_session_factory());
+           SessionFactory factory = make_echo_session_factory(),
+           SessionFactory http_factory = {}, TickCallback on_tick = {});
     void wake_for_stop();
     ~Worker();
-    ConnectionId submit(Fd client);
+    ConnectionId submit(Fd client, std::uint8_t listener_kind = 0);
     void request_close(ConnectionId id);
 
 private:
     void loop();
     void receive_clients();
     void notify();
+    SessionContext make_context(ConnectionId id);
 
     Options options_;
     Fd poller_;
@@ -48,9 +62,10 @@ private:
     void arm_timer();
     void expire(Time now);
     Slots& slots_;
-    Inbox inbox_;
+    std::shared_ptr<WorkerDispatch> dispatch_;
     Shutdown& shutdown_;
-    SessionFactory factory_;
+    std::vector<SessionFactory> factories_;
+    TickCallback on_tick_;
     bool draining_ = false;
     bool service(Connection& client, std::uint32_t flags);
     void schedule(std::uint64_t id, std::uint32_t flags);

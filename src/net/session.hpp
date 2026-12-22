@@ -1,10 +1,21 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 
 namespace streamrelay {
+
+using AsyncPostFn = std::function<bool(std::string data, bool close_after)>;
+using AsyncCloseFn = std::function<void()>;
+
+struct SessionContext {
+    std::uint64_t connection_id = 0;
+    AsyncPostFn post;
+    AsyncCloseFn close;
+};
 
 class ConnectionSink {
 public:
@@ -20,8 +31,10 @@ enum class SessionAction {
 class Session {
 public:
     virtual ~Session() = default;
+    virtual void on_open(const SessionContext&) {}
     virtual SessionAction on_data(std::string_view data, ConnectionSink& sink) = 0;
     virtual void on_close() {}
+    virtual bool exempt_idle_timeout() const { return false; }
 };
 
 using SessionFactory = std::function<std::unique_ptr<Session>()>;

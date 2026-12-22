@@ -3,43 +3,21 @@
 #include "buffer.hpp"
 
 #include <sys/eventfd.h>
-#include <sys/timerfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 
 namespace streamrelay {
 
-Worker::Worker(const Options& options, Slots& slots, Shutdown& shutdown, SessionFactory factory)
-    : options_(options),
-      poller_(checked(epoll_create1(EPOLL_CLOEXEC), "epoll_create1")),
-      wake_(checked(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), "eventfd")), slots_(slots),
-      shutdown_(shutdown), factory_(std::move(factory)) {
-    timer_ = Fd(checked(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC), "timerfd"));
-    watch(poller_.get(), EPOLL_CTL_ADD, timer_.get(), EPOLLIN, 1);
-    watch(poller_.get(), EPOLL_CTL_ADD, wake_.get(), EPOLLIN, 0);
-    thread_ = std::thread([this] {
-        loop();
-        // The owner releases live sockets even if the main thread is joining a peer.
-        clients_.clear();
-        inbox_.take();
-    });
-}
-
-Worker::~Worker() {
-    shutdown_.request();
-    wake_for_stop();
-    thread_.join();
-}
-
-void Worker::wake_for_stop() {
-    inbox_.stop();
-    notify();
-}
-
-void Worker::notify() {
-    while (eventfd_write(wake_.get(), 1) < 0) {
+void WorkerDispatch::notify() {
+    std::lock_guard lock(wake_mutex);
+    if (wake_fd_ < 0) {
+        return;
+    }
+    while (eventfd_write(wake_fd_, 1) < 0) {
         if (errno == EAGAIN) {
             return;
         }
@@ -49,14 +27,62 @@ void Worker::notify() {
     }
 }
 
-ConnectionId Worker::submit(Fd client) {
+void WorkerDispatch::detach() {
+    std::lock_guard lock(wake_mutex);
+    wake_fd_ = -1;
+}
+
+Worker::Worker(const Options& options, Slots& slots, Shutdown& shutdown, SessionFactory factory,
+               SessionFactory http_factory, TickCallback on_tick)
+    : options_(options),
+      poller_(checked(epoll_create1(EPOLL_CLOEXEC), "epoll_create1")),
+      wake_(checked(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), "eventfd")),
+      slots_(slots),
+      shutdown_(shutdown),
+      on_tick_(std::move(on_tick)) {
+    factories_.push_back(std::move(factory));
+    if (http_factory) {
+        factories_.push_back(std::move(http_factory));
+    }
+    timer_ = Fd(checked(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC), "timerfd"));
+    watch(poller_.get(), EPOLL_CTL_ADD, timer_.get(), EPOLLIN, 1);
+    watch(poller_.get(), EPOLL_CTL_ADD, wake_.get(), EPOLLIN, 0);
+    dispatch_ = std::make_shared<WorkerDispatch>(wake_.get());
+    thread_ = std::thread([this] {
+        loop();
+        // The owner releases live sockets even if the main thread is joining a peer.
+        clients_.clear();
+        dispatch_->inbox.take();
+    });
+}
+
+Worker::~Worker() {
+    shutdown_.request();
+    wake_for_stop();
+    thread_.join();
+    dispatch_->detach();
+}
+
+void Worker::wake_for_stop() {
+    dispatch_->inbox.stop();
+    notify();
+}
+
+void Worker::notify() {
+    dispatch_->notify();
+}
+
+ConnectionId Worker::submit(Fd client, std::uint8_t listener_kind) {
     auto lease = slots_.acquire();
     const auto id = lease.id;
     if (!id) {
         std::fputs("REJECT connection_limit\n", stderr);
         return 0;
     }
-    if (!inbox_.post(Connection(std::move(client), std::move(lease)))) {
+    const std::size_t output_limit =
+        listener_kind == 1 ? options_.http_output_limit : kOutputLimit;
+    if (!dispatch_->inbox.post(Connection(std::move(client), std::move(lease), output_limit,
+                                          listener_kind))) {
         std::fputs("REJECT queue_full\n", stderr);
         return 0;
     }
@@ -65,23 +91,75 @@ ConnectionId Worker::submit(Fd client) {
 }
 
 void Worker::request_close(ConnectionId id) {
-    inbox_.request_close(id);
+    dispatch_->inbox.request_close(id);
     notify();
+}
+
+SessionContext Worker::make_context(ConnectionId id) {
+    SessionContext ctx;
+    ctx.connection_id = id;
+    std::weak_ptr<WorkerDispatch> weak = dispatch_;
+    ctx.post = [weak, id](std::string data, bool close_after) {
+        auto dispatch = weak.lock();
+        if (!dispatch) {
+            return false;
+        }
+        OutboundTask task;
+        task.id = id;
+        task.data = std::move(data);
+        task.close_after = close_after;
+        if (!dispatch->inbox.post_outbound(std::move(task))) {
+            dispatch->inbox.request_close(id);
+            dispatch->notify();
+            return false;
+        }
+        dispatch->notify();
+        return true;
+    };
+    ctx.close = [weak, id]() {
+        auto dispatch = weak.lock();
+        if (!dispatch) {
+            return;
+        }
+        dispatch->inbox.request_close(id);
+        dispatch->notify();
+    };
+    return ctx;
 }
 
 void Worker::receive_clients() {
     eventfd_t count;
     while (eventfd_read(wake_.get(), &count) == 0 || errno == EINTR) {}
-    auto batch = inbox_.take();
+    auto batch = dispatch_->inbox.take();
     for (auto& entry : batch.incoming) {
         if (shutdown_.requested()) {
             break;
         }
         const auto id = entry.lease.id;
-        entry.session = factory_ ? factory_() : std::make_unique<EchoSession>();
+        const std::size_t idx = entry.listener_kind < factories_.size() ? entry.listener_kind : 0;
+        entry.session = factories_[idx] ? factories_[idx]() : std::make_unique<EchoSession>();
+        entry.session->on_open(make_context(id));
         watch(poller_.get(), EPOLL_CTL_ADD, entry.fd.get(), EPOLLIN, id);
         entry.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
         clients_.insert(std::move(entry));
+    }
+    for (auto& task : batch.outbound) {
+        if (shutdown_.requested()) {
+            continue;
+        }
+        auto* current = clients_.find(task.id);
+        if (!current) {
+            continue;
+        }
+        if (!task.data.empty() && !current->enqueue(task.data.data(), task.data.size())) {
+            std::fputs("CLOSE output_limit\n", stderr);
+            clients_.close(task.id);
+            continue;
+        }
+        if (task.close_after) {
+            current->eof = true;
+        }
+        schedule(task.id, EPOLLOUT);
     }
     for (auto id : batch.closing) {
         if (id) {
@@ -99,6 +177,7 @@ bool Worker::service(Connection& client, std::uint32_t flags) {
         }
         return send(fd, data, size, MSG_NOSIGNAL);
     };
+    const bool exempt_idle = client.session && client.session->exempt_idle_timeout();
     std::size_t writes = kIoBudget;
     auto flush = [&] {
         const auto before = client.output.size();
@@ -106,7 +185,9 @@ bool Worker::service(Connection& client, std::uint32_t flags) {
         writes -= before - client.output.size();
         client.deadlines.sent(Clock::now(), options_.write_timeout_ms,
                               client.output.size() != 0, before != client.output.size());
-        if (before != client.output.size()) {
+        if (exempt_idle) {
+            client.deadlines.idle = Time::max();
+        } else if (before != client.output.size()) {
             client.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
         }
         return success;
@@ -141,13 +222,18 @@ bool Worker::service(Connection& client, std::uint32_t flags) {
     while (reads && !client.eof && !shutdown_.requested()) {
         const ssize_t n = recv(fd, input_.reserve_tail(reads), reads, 0);
         if (n > 0) {
-            client.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
+            if (!exempt_idle) {
+                client.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
+            }
             reads -= n;
             input_.commit(n);
             Sink sink(client);
             const SessionAction action = client.session->on_data(
                 std::string_view(input_.data(), input_.size()), sink);
             input_.consume(n);
+            if (client.session->exempt_idle_timeout()) {
+                client.deadlines.idle = Time::max();
+            }
             if (sink.output_limit()) {
                 std::fputs("CLOSE output_limit\n", stderr);
                 return false;
@@ -192,10 +278,12 @@ void Worker::arm_timer() {
     itimerspec spec{};
     if (clients_.size()) {
         const auto deadline = draining_ ? shutdown_.deadline() : clients_.earliest();
-        const auto left = deadline - Clock::now();
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(left).count();
-        spec.it_value.tv_sec = ns > 0 ? ns / 1000000000 : 0;
-        spec.it_value.tv_nsec = ns > 0 ? ns % 1000000000 : 1;
+        if (deadline != Time::max()) {
+            const auto left = deadline - Clock::now();
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(left).count();
+            spec.it_value.tv_sec = ns > 0 ? ns / 1000000000 : 0;
+            spec.it_value.tv_nsec = ns > 0 ? ns % 1000000000 : 1;
+        }
     }
     checked(timerfd_settime(timer_.get(), 0, &spec, nullptr), "arm timer");
 }
@@ -212,7 +300,8 @@ void Worker::loop() {
     std::array<epoll_event, 64> events;
     for (;;) {
         arm_timer();
-        int n = epoll_wait(poller_.get(), events.data(), events.size(), ready_.empty() ? -1 : 0);
+        const int wait_ms = ready_.empty() ? (on_tick_ ? 50 : -1) : 0;
+        int n = epoll_wait(poller_.get(), events.data(), events.size(), wait_ms);
         if (n < 0 && errno == EINTR) {
             continue;
         }
@@ -227,6 +316,9 @@ void Worker::loop() {
             } else {
                 schedule(id, events[i].events);
             }
+        }
+        if (on_tick_ && !shutdown_.requested()) {
+            on_tick_();
         }
         if (shutdown_.requested() && !draining_) {
             draining_ = true;

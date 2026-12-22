@@ -2,19 +2,27 @@
 
 #include "session.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace streamrelay {
 
 struct Options {
     std::uint16_t port = 0;
+    std::uint16_t http_port = 8080;
+    bool enable_http = false;
     int workers = 2;
     int idle_timeout_ms = 30000;
     int write_timeout_ms = 5000;
+    std::size_t http_output_limit = 2 * 1024 * 1024;
     std::string ready_scheme = "tcp";
 };
 
-void serve(const Options& options, SessionFactory factory = make_echo_session_factory());
+using TickCallback = std::function<void()>;
+
+void serve(const Options& options, SessionFactory factory = make_echo_session_factory(),
+           SessionFactory http_factory = {}, TickCallback on_tick = {});
 
 }  // namespace streamrelay

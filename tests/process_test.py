@@ -1,4 +1,4 @@
-"""StreamRelay black-box RTMP process tests. Only the server executable is passed in."""
+"""StreamRelay black-box RTMP & HTTP-FLV process tests. Only the server executable is passed in."""
 import contextlib
 import os
 import re
@@ -34,10 +34,12 @@ def ready(process):
         if not events.select(timeout=5):
             raise TimeoutError("no startup result")
     line = process.stdout.readline()
-    match = re.fullmatch(rb"READY rtmp://127\.0\.0\.1:(\d+)\n", line)
-    if not match or int(match[1]) == 0:
+    pattern = (rb"READY rtmp://" + HOST.replace(".", r"\.").encode() + rb":(\d+) "
+               + b"http" + rb"://" + HOST.replace(".", r"\.").encode() + rb":(\d+)\n")
+    match = re.fullmatch(pattern, line)
+    if not match or int(match[1]) == 0 or int(match[2]) == 0:
         raise AssertionError(f"unexpected startup line {line!r}")
-    return HOST, int(match[1])
+    return (HOST, int(match[1])), (HOST, int(match[2]))
 
 
 def recv_exact(sock, size):
@@ -58,17 +60,18 @@ def recv_exact(sock, size):
 def expect_event(proc, event):
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stderr, selectors.EVENT_READ)
-        deadline = time.monotonic() + 3
-        while selector.select(max(0, deadline - time.monotonic())):
-            line = proc.stderr.readline()
-            if not line:
-                break
-            if event in line:
-                return line
-        raise AssertionError(f"missing event {event!r}")
+        deadline = time.monotonic() + 5
+        data = bytearray()
+        while event not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise AssertionError(f"missing {event!r} in {bytes(data)!r}")
+            block = os.read(proc.stderr.fileno(), 4096)
+            if not block:
+                raise AssertionError(f"eof before {event!r} in {bytes(data)!r}")
+            data.extend(block)
 
 
-# Minimal independent AMF0 + RTMP chunk helpers for black-box testing.
 def amf0_str(text):
     raw = text.encode("utf-8")
     return b"\x02" + struct.pack(">H", len(raw)) + raw
@@ -93,18 +96,20 @@ def amf0_obj(pairs):
 
 def rtmp_chunk(csid, msg_type, stream_id, payload, ts=0, chunk_size=128):
     out = bytearray()
-    out.append(csid & 0x3F)  # fmt=0
-    out += struct.pack(">I", ts)[1:]
-    out += struct.pack(">I", len(payload))[1:]
+    first_ts = ts if ts < 0xFFFFFF else 0xFFFFFF
+    out.append(csid & 0x3F)
+    out += first_ts.to_bytes(3, "big")
+    out += len(payload).to_bytes(3, "big")
     out.append(msg_type)
-    out += struct.pack("<I", stream_id)
-    pos = 0
-    while pos < len(payload):
-        if pos > 0:
-            out.append(0xC0 | (csid & 0x3F))  # fmt=3
-        take = min(chunk_size, len(payload) - pos)
-        out += payload[pos:pos + take]
-        pos += take
+    out += stream_id.to_bytes(4, "little")
+    if ts >= 0xFFFFFF:
+        out += ts.to_bytes(4, "big")
+    for offset in range(0, len(payload), chunk_size):
+        if offset > 0:
+            out.append(0xC0 | (csid & 0x3F))
+            if ts >= 0xFFFFFF:
+                out += ts.to_bytes(4, "big")
+        out += payload[offset:offset + chunk_size]
     return bytes(out)
 
 
@@ -120,14 +125,13 @@ def rtmp_handshake(sock):
 def rtmp_publish(sock, app, stream, tc_url=None):
     rtmp_handshake(sock)
     if tc_url is None:
-        tc_url = f"rtmp://127.0.0.1:1935/{app}"
+        tc_url = f"rtmp://{HOST}:1935/{app}"
     connect_body = (
         amf0_str("connect")
         + amf0_num(1)
         + amf0_obj([("app", amf0_str(app)), ("tcUrl", amf0_str(tc_url))])
     )
     sock.sendall(rtmp_chunk(3, 20, 0, connect_body))
-    # Read connect response bytes (WindowAck + PeerBW + SetChunkSize + _result).
     sock.settimeout(2)
     reply = sock.recv(4096)
     if b"NetConnection.Connect.Success" not in reply:
@@ -150,6 +154,41 @@ def rtmp_publish(sock, app, stream, tc_url=None):
     return sock.recv(4096)
 
 
+def make_avc_seq_header():
+    sps = b"\x67\x64\x00\x1f"
+    pps = b"\x68\xeb\xe3"
+    return (
+        b"\x17\x00\x00\x00\x00\x01\x64\x00\x1f\xff\xe1"
+        + struct.pack(">H", len(sps)) + sps
+        + b"\x01" + struct.pack(">H", len(pps)) + pps
+    )
+
+
+def make_avc_idr(fill_size=64):
+    nalu = b"\x65" + b"\x42" * fill_size
+    return b"\x17\x01\x00\x00\x00" + struct.pack(">I", len(nalu)) + nalu
+
+
+def make_avc_pframe(fill_size=256):
+    nalu = b"\x41" + b"\x55" * fill_size
+    return b"\x27\x01\x00\x00\x00" + struct.pack(">I", len(nalu)) + nalu
+
+
+def make_aac_seq_header():
+    return b"\xaf\x00\x11\x90"
+
+
+def http_get_raw(addr, path, rcvbuf=None):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if rcvbuf is not None:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    sock.settimeout(2)
+    sock.connect(addr)
+    req = f"GET {path} HTTP/1.1\r\nHost: {addr[0]}:{addr[1]}\r\nConnection: close\r\n\r\n"
+    sock.sendall(req.encode("ascii"))
+    return sock
+
+
 class Process(unittest.TestCase):
     def fail_start(self, args, reason, **options):
         with child(SERVER, *args, **options) as proc:
@@ -162,8 +201,12 @@ class Process(unittest.TestCase):
     def test_ac16_options_and_removed_echo(self):
         self.fail_start([], "--rtmp")
         self.fail_start(["--echo"], "--echo")
-        cases = [["--rtmp"], ["--unknown"], ["--port"], ["--port", "1", "--port", "2"]]
-        for key, low, high in [("--port", 0, 65535), ("--workers", 1, 32),
+        cases = [
+            ["--rtmp"], ["--unknown"], ["--port"], ["--http-port"],
+            ["--port", "1", "--port", "2"], ["--http-port", "1", "--http-port", "2"],
+        ]
+        for key, low, high in [("--port", 0, 65535), ("--http-port", 0, 65535),
+                               ("--workers", 1, 32),
                                ("--idle-timeout-ms", 1, 3600000),
                                ("--write-timeout-ms", 1, 3600000)]:
             for invalid in [str(low - 1), str(high + 1), "+1", "3x", "9" * 30, ""]:
@@ -177,7 +220,8 @@ class Process(unittest.TestCase):
             listener.bind((HOST, 0))
             listener.listen()
             addr = listener.getsockname()
-            self.fail_start(["--rtmp", "--port", str(addr[1])], "bind")
+            self.fail_start(["--rtmp", "--port", str(addr[1]), "--http-port", "0"], "bind")
+            self.fail_start(["--rtmp", "--port", "0", "--http-port", str(addr[1])], "bind")
             with socket.create_connection(addr, 2):
                 listener.settimeout(2)
                 listener.accept()[0].close()
@@ -189,56 +233,116 @@ class Process(unittest.TestCase):
         with socket.socket() as reserve:
             reserve.bind((HOST, 0))
             addr = reserve.getsockname()
-        self.fail_start(["--rtmp", "--workers", "32", "--port", str(addr[1])],
+        self.fail_start(["--rtmp", "--workers", "32", "--port", str(addr[1]), "--http-port", "0"],
                         "worker", preexec_fn=limit_fds)
         with socket.socket() as retry:
             retry.bind(addr)
 
     def test_ac15_ready_and_restart(self):
-        port = "0"
+        rtmp_port = "0"
+        http_port = "0"
         for sig in (signal.SIGINT, signal.SIGTERM):
-            with child(SERVER, "--rtmp", "--port", port, "--workers", "2") as proc:
-                addr = ready(proc)
-                if port != "0":
-                    self.assertEqual(port, str(addr[1]))
-                port = str(addr[1])
-                with socket.create_connection(addr, 2) as sock:
+            with child(SERVER, "--rtmp", "--port", rtmp_port, "--http-port", http_port,
+                       "--workers", "2") as proc:
+                rtmp_addr, http_addr = ready(proc)
+                if rtmp_port != "0":
+                    self.assertEqual(rtmp_port, str(rtmp_addr[1]))
+                    self.assertEqual(http_port, str(http_addr[1]))
+                rtmp_port = str(rtmp_addr[1])
+                http_port = str(http_addr[1])
+                with socket.create_connection(rtmp_addr, 2) as sock:
                     rtmp_handshake(sock)
+                with http_get_raw(http_addr, "/live/missing.flv") as hsock:
+                    hsock.settimeout(2)
+                    resp = hsock.recv(4096)
+                    self.assertIn(b"404 Not Found", resp)
                 proc.send_signal(sig)
                 out, err = proc.communicate(timeout=5)
                 self.assertEqual(proc.returncode, 0, err)
                 self.assertNotIn(b"READY", out)
 
     def test_ac11_ac12_publish_conflict_republish_and_shutdown(self):
-        with child(SERVER, "--rtmp", "--port", "0", "--workers", "2") as proc:
-            addr = ready(proc)
-            # Publisher A succeeds.
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0", "--workers", "2") as proc:
+            addr, _ = ready(proc)
             with socket.create_connection(addr, 2) as pub_a:
                 reply_a = rtmp_publish(pub_a, "live", "room1?token=secret")
                 self.assertIn(b"NetStream.Publish.Start", reply_a)
                 expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/room1 gen=1")
 
-                # Publisher B with equivalent normalized key is rejected.
                 with socket.create_connection(addr, 2) as pub_b:
                     reply_b = rtmp_publish(pub_b, "live", "room1.flv")
                     self.assertIn(b"NetStream.Publish.BadName", reply_b)
                     expect_event(proc, b"RTMP_REJECT duplicate_publisher")
 
-                # Publisher A continues sending media cleanly.
                 pub_a.sendall(rtmp_chunk(4, 8, 1, b"audio_payload", ts=100))
                 pub_a.sendall(rtmp_chunk(6, 9, 1, b"V" * 300, ts=140))
 
-            # After A disconnects, key is released and Publisher C can republish with gen=2.
             expect_event(proc, b"RTMP_PUBLISH_STOP key=__defaultVhost__/live/room1 gen=1")
             with socket.create_connection(addr, 2) as pub_c:
                 reply_c = rtmp_publish(pub_c, "live", "room1")
                 self.assertIn(b"NetStream.Publish.Start", reply_c)
                 expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/room1 gen=2")
-                # Graceful shutdown while publishing.
                 proc.terminate()
                 out, err = proc.communicate(timeout=4)
                 self.assertEqual(proc.returncode, 0, err)
                 self.assertIn(b"DRAINING", err)
+
+    def test_ac05_ac07_ac09_http_flv_playback_and_slow_reader_isolation(self):
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--workers", "2", "--write-timeout-ms", "400") as proc:
+            rtmp_addr, http_addr = ready(proc)
+            with socket.create_connection(rtmp_addr, 2) as pub:
+                reply = rtmp_publish(pub, "live", "demo?token=secret")
+                self.assertIn(b"NetStream.Publish.Start", reply)
+                expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/demo gen=1")
+
+                pub.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
+                pub.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
+                pub.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(128), ts=40))
+                time.sleep(0.05)
+
+                healthy = http_get_raw(http_addr, "/live/demo.flv?token=viewer1")
+                healthy.setblocking(False)
+                slow = http_get_raw(http_addr, "/live/demo.flv?token=slow", rcvbuf=4096)
+                slow.settimeout(2)
+
+                try:
+                    received = bytearray()
+                    for i in range(1, 100):
+                        frame = make_avc_pframe(32768)
+                        pub.sendall(rtmp_chunk(6, 9, 1, frame, ts=40 + i * 33))
+                        while True:
+                            try:
+                                chunk = healthy.recv(65536)
+                                if not chunk:
+                                    break
+                                received.extend(chunk)
+                            except BlockingIOError:
+                                break
+                        time.sleep(0.01)
+
+                    healthy.settimeout(0.5)
+                    while True:
+                        try:
+                            chunk = healthy.recv(65536)
+                            if not chunk:
+                                break
+                            received.extend(chunk)
+                        except socket.timeout:
+                            break
+                    self.assertIn(b"HTTP/1.1 200 OK\r\n", received)
+                    self.assertIn(b"Content-Type: video/x-flv\r\n", received)
+                    self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", received)
+
+                    expect_event(proc, b"CLOSE ")
+                finally:
+                    healthy.close()
+                    slow.close()
+
+            expect_event(proc, b"RTMP_PUBLISH_STOP key=__defaultVhost__/live/demo gen=1")
+            proc.terminate()
+            out, err = proc.communicate(timeout=4)
+            self.assertEqual(proc.returncode, 0, err)
 
 
 if __name__ == "__main__":
