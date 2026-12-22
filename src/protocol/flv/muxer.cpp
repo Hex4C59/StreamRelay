@@ -19,6 +19,23 @@ void append_be32(std::uint32_t value, std::string& out) {
     out.push_back(static_cast<char>(value & 0xFFu));
 }
 
+// RTMP data messages carry an AMF0 "@setDataFrame" string before "onMetaData"; FLV script
+// tags must start at "onMetaData". Returns the number of leading bytes to skip (0 or 16).
+std::size_t script_prefix_length(const media::PayloadBuffer& payload) {
+    static constexpr std::array<std::uint8_t, 16> kSetDataFrame = {
+        0x02, 0x00, 0x0D, '@', 's', 'e', 't', 'D', 'a', 't', 'a', 'F', 'r', 'a', 'm', 'e',
+    };
+    if (payload.size() < kSetDataFrame.size()) {
+        return 0;
+    }
+    for (std::size_t i = 0; i < kSetDataFrame.size(); ++i) {
+        if (payload[i] != kSetDataFrame[i]) {
+            return 0;
+        }
+    }
+    return kSetDataFrame.size();
+}
+
 }  // namespace
 
 void encode_flv_header(std::string& out) {
@@ -35,6 +52,7 @@ bool encode_flv_tag(const media::MediaPacket& packet, std::string& out) {
     }
 
     std::uint8_t tag_type = 0;
+    std::size_t skip = 0;
     switch (packet.track) {
         case media::Track::kAudio:
             tag_type = kFlvTagAudio;
@@ -44,12 +62,13 @@ bool encode_flv_tag(const media::MediaPacket& packet, std::string& out) {
             break;
         case media::Track::kData:
             tag_type = kFlvTagScript;
+            skip = script_prefix_length(*packet.payload);
             break;
         default:
             return false;
     }
 
-    const std::uint32_t data_size = static_cast<std::uint32_t>(packet.payload->size());
+    const std::uint32_t data_size = static_cast<std::uint32_t>(packet.payload->size() - skip);
     const std::uint32_t ts32 = static_cast<std::uint32_t>(packet.dts_ms & 0xFFFFFFFFu);
 
     out.reserve(out.size() + 11u + data_size + 4u);
@@ -58,7 +77,7 @@ bool encode_flv_tag(const media::MediaPacket& packet, std::string& out) {
     append_be24(ts32 & 0xFFFFFFu, out);
     out.push_back(static_cast<char>((ts32 >> 24) & 0xFFu));  // TimestampExtended
     append_be24(0, out);                                     // StreamID = 0
-    out.append(reinterpret_cast<const char*>(packet.payload->data()), data_size);
+    out.append(reinterpret_cast<const char*>(packet.payload->data() + skip), data_size);
     append_be32(11u + data_size, out);                       // PreviousTagSize
     return true;
 }

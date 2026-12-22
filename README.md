@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M1.4 HTTP-FLV 播放与慢读隔离实现完成，待 Linux/WSL 四套预设复测与验收**　Linux 主程序支持显式 `--rtmp` 推流接入、H.264/AAC 解帧与 GOP 缓存，以及 HTTP/1.1 Chunked FLV 播放出口（含慢读硬上限/写超时隔离）。
+**M1.4 HTTP-FLV 播放已归档，M1.5 真实单路独立验证已完成（待开发者验收）**　Linux 主程序支持显式 `--rtmp` 推流接入、H.264/AAC 解帧与 GOP 缓存，以及 HTTP/1.1 Chunked FLV 播放出口（含慢读硬上限/写超时隔离与 Script Tag `@setDataFrame` 剥离）。详见 [M1.5 实机验收报告](docs/m1.5-acceptance.md)。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [M1.4 提案](openspec/changes/add-http-flv-playback/proposal.md)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
@@ -24,7 +24,8 @@ ctest --preset debug
 
 - **RTMP 推流（OBS Studio）**：选择自定义 RTMP 服务，地址指向本机回环 `1935` 端口的 `/live` 应用，推流码填 `demo`（可带查询参数如 `demo?token=xxx`，日志自动脱敏）。
 - **HTTP-FLV 播放（VLC / flv.js）**：使用 HTTP 协议请求本机回环 `8080` 端口的 `/live/demo.flv`（与推流共享规范化流键 `__defaultVhost__/live/demo`；查询参数与 `.flv` 后缀不影响流键匹配）。
-- **支持编码**：视频 H.264（AVC），音频 AAC（含 `AudioSpecificConfig` 与裸帧）。
+- **支持编码**：视频 H.264（AVC），音频 AAC（含 `AudioSpecificConfig` 与裸帧）；Script Tag 自动剥离 RTMP 前导 `@setDataFrame`，直接从 `onMetaData` 输出。
+- **实测客户端版本**：OBS Studio `33.0.3`（x264 CBR 2500 kbps / 720p30 / 2 s GOP / AAC 160 kbps 48 kHz）、VLC `3.0.24 Vetinari`、flv.js `1.6.2`（Chrome `159.0.8154.108`），详见 [M1.5 实机验收报告](docs/m1.5-acceptance.md)。
 
 按 Ctrl+C 或向该进程发 SIGTERM 停止，退出码为 0。再指定刚才的端口即可重启。启动失败时检查标准错误，无需手动清理端口。
 
@@ -57,7 +58,7 @@ cmake --build build/server --parallel 4
 | 冷流等待超时（发布中但无配置/IDR） | 非阻塞等待最长 5 秒后返回 HTTP `504 Gateway Timeout` 并关闭连接 |
 | 非法请求 / 路径穿越 / 超长头 | HTTP `400 Bad Request`（非 GET/OPTIONS 返回 `405 Method Not Allowed`）并关闭连接 |
 | CORS 预检 `OPTIONS` | HTTP `204 No Content`（含 `Access-Control-Allow-Origin: *`） |
-| 推流正常结束 | 观众收到 HTTP Chunked 终止块 `0\r\n\r\n` 后干净关闭 |
+| 推流正常结束 | 观众收到 HTTP Chunked 终止块 `0\r\n\r\n` 后干净关闭（实测 VLC 触发 `EndReached`，flv.js 触发 `LOADING_COMPLETE`/`ended`） |
 | 观众停读（慢连接） | 超过单连接 `2 MiB` 发送队列硬上限或 `write-timeout-ms` 时仅断开该观众，发布者与正常观众不受影响 |
 
 ### 正常停机与资源上限

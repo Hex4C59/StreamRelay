@@ -296,6 +296,9 @@ class Process(unittest.TestCase):
                 self.assertIn(b"NetStream.Publish.Start", reply)
                 expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/demo gen=1")
 
+                metadata = (amf0_str("@setDataFrame") + amf0_str("onMetaData")
+                            + amf0_obj([("width", amf0_num(1280))]))
+                pub.sendall(rtmp_chunk(5, 18, 1, metadata, ts=0))
                 pub.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
                 pub.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
                 pub.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(128), ts=40))
@@ -333,6 +336,10 @@ class Process(unittest.TestCase):
                     self.assertIn(b"HTTP/1.1 200 OK\r\n", received)
                     self.assertIn(b"Content-Type: video/x-flv\r\n", received)
                     self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", received)
+                    # M1.5 AC-01: the first Script Tag payload starts at onMetaData.
+                    script_at = received.index(b"\x02\x00\x0aonMetaData")
+                    self.assertEqual(received[script_at - 11], 0x12)
+                    self.assertNotIn(b"@setDataFrame", received)
 
                     expect_event(proc, b"CLOSE ")
                 finally:

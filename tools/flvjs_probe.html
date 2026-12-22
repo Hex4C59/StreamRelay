@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>StreamRelay M1.5 · flv.js</title>
+    <style>
+        body { margin: 0; background: #10171f; color: #edf3fa; font: 16px system-ui, sans-serif; }
+        main { margin: 8vh auto; width: min(1100px, 94vw); }
+        h1 { font-size: 22px; font-weight: 600; margin: 0 0 20px; }
+        section { display: flex; flex-wrap: wrap; gap: 28px; align-items: center; }
+        #screen { width: 640px; height: 360px; background: #04070b; }
+        #state { color: #64dbc4; font-weight: 600; }
+        pre { color: #c5d6e8; line-height: 1.9; white-space: pre-wrap; font-size: 15px; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>StreamRelay M1.5 · HTTP-FLV</h1>
+        <section>
+            <div id="screen"></div>
+            <div>
+                <div id="state" role="status">Preparing flv.js</div>
+                <pre id="metrics"></pre>
+            </div>
+        </section>
+    </main>
+    <script src="/flv.min.js"></script>
+    <script type="module">
+const state = document.querySelector('#state');
+const metrics = document.querySelector('#metrics');
+const screen = document.querySelector('#screen');
+const canvas = document.createElement('canvas');
+canvas.width = canvas.height = 64;
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+function parameters() {
+    const query = new URLSearchParams(location.search);
+    const mode = query.get('mode') ?? 'first-frame';
+    const stash = query.get('stash') ?? 'off';
+    if (!['first-frame', 'continuous', 'reconnect', 'watch'].includes(mode)) throw new Error('Invalid mode');
+    if (!['on', 'off'].includes(stash)) throw new Error('Invalid stash setting');
+
+    function number(key, fallback) {
+        const raw = query.get(key);
+        if (raw === null) return fallback;
+        const value = Number(raw);
+        if (!raw.trim() || !Number.isFinite(value) || value < 0) throw new Error('Invalid ' + key);
+        return value;
+    }
+    const runs = number('runs', 30);
+    const duration_s = number('duration_s', mode === 'watch' ? 60 : 600);
+    const sample_s = number('sample_s', 5);
+    const interval_ms = number('interval_ms', 1000);
+    if (!Number.isSafeInteger(runs) || !runs || !duration_s ||
+        Math.max(sample_s * 1000, duration_s * 1000, interval_ms) > 2147483647) {
+        throw new Error('Invalid run count or duration');
+    }
+    return {
+        mode, stash, duration_s, sample_s, interval_ms,
+        runs: mode === 'continuous' || mode === 'watch' ? 1 : runs,
+        url: query.get('url') ?? 'http://127.0.0.1:8080/live/demo.flv',
+        label: query.get('label') ?? '',
+    };
+}
+
+function classify_color(video) {
+    const x = Math.floor(video.videoWidth / 2) - 32;
+    const y = Math.floor(video.videoHeight / 2) - 32;
+    ctx.drawImage(video, x, y, 64, 64, 0, 0, 64, 64);
+    const { data } = ctx.getImageData(0, 0, 64, 64);
+    let red = 0, green = 0, blue = 0;
+    for (let i = 0; i < data.length; i += 4) {
+        red += data[i];
+        green += data[i + 1];
+        blue += data[i + 2];
+    }
+    if (red > 150 * 4096 && red > 2 * green && red > 2 * blue) return 'A';
+    if (blue > 150 * 4096 && blue > 2 * red && blue > 2 * green) return 'B';
+    return 'unknown';
+}
+
+function classify_tone(samples, rate) {
+    function power(hz) {
+        const coefficient = 2 * Math.cos(2 * Math.PI * hz / rate);
+        let last = 0, previous = 0;
+        for (const sample of samples) {
+            const current = sample + coefficient * last - previous;
+            previous = last;
+            last = current;
+        }
+        return last * last + previous * previous - coefficient * last * previous;
+    }
+    const low = power(440), high = power(880);
+    // Same 1% full-scale peak threshold as vlc_probe.py.
+    if (4 * Math.max(low, high) < 0.0001 * samples.length ** 2) return 'none';
+    if (low >= 10 * high) return '440';
+    if (high >= 10 * low) return '880';
+    return 'none';
+}
+
+// Bind a pending read to its run so a late resolution cannot time the next player.
+let first_chunk = null;
+const reader = ReadableStreamDefaultReader.prototype;
+const read = reader.read;
+reader.read = function (...args) {
+    const capture = first_chunk;
+    const promise = read.apply(this, args);
+    if (!capture) return promise;
+    return promise.then(chunk => {
+        if (capture === first_chunk && !chunk.done && chunk.value?.byteLength) {
+            capture(performance.now());
+            first_chunk = null;
+        }
+        return chunk;
+    });
+};
+
+function show(r) {
+    const ms = value => value === null ? '—' : value.toFixed(1) + ' ms';
+    metrics.textContent = [
+        'flv.js ' + r.player_version + '   ' + r.config,
+        'First byte    ' + ms(r.first_byte_ms),
+        'First frame   ' + ms(r.first_frame_ms),
+        'Frames        ' + r.frames + '    Stalls  ' + r.stalls,
+        'Max gap       ' + ms(r.max_gap_ms),
+        'Color         A ' + r.colors.A + '   B ' + r.colors.B + '   ? ' + r.colors.unknown,
+        'Tone          440 Hz ' + r.tones[440] + '   880 Hz ' + r.tones[880],
+        r.error ?? (r.ended ? 'Stream ended' : ''),
+    ].join('\n');
+}
+
+async function measure(options, run) {
+    const { mode, url, stash, sample_s, duration_s, label } = options;
+    const r = {
+        player: 'flvjs', mode, config: 'stash=' + stash, run, ok: false,
+        first_byte_ms: null, first_frame_ms: null, color_first: null,
+        colors: { A: 0, B: 0, unknown: 0 }, tones: { 440: 0, 880: 0, none: 0 },
+        frames: 0, max_gap_ms: null, stalls: 0, dropped: null, ended: false, error: null,
+        player_version: flvjs.version, extra: { label, ua: navigator.userAgent, sample_s, duration_s },
+    };
+    show(r);
+    const video = document.createElement('video');
+    video.width = 640;
+    video.height = 360;
+    video.muted = false;
+    video.autoplay = true;
+    screen.append(video);
+
+    const done = Promise.withResolvers();
+    let player, audio, t_request, deadline, audio_timer, frame_id;
+    let previous = null, finished = false;
+
+    function finish(error = null) {
+        if (finished) return;
+        finished = true;
+        r.error = error;
+        done.resolve();
+    }
+
+    function ended() {
+        if (finished) return;
+        r.ended = true;
+        r.extra.ended_ms = performance.now() - t_request;
+        if (!r.frames) return finish('stream ended before first frame');
+        finish(mode === 'watch' ? null : 'stream ended during sampling');
+    }
+
+    function display(now, metadata) {
+        if (finished) return;
+        const time = metadata.expectedDisplayTime;
+        if (previous === null) {
+            if (time - t_request > 10000) return finish('no first frame in 10s');
+            r.first_frame_ms = time - t_request;
+            clearTimeout(deadline);
+            const seconds = mode === 'continuous' ? duration_s : sample_s;
+            const stop = mode === 'watch' ? t_request + duration_s * 1000 : time + seconds * 1000;
+            deadline = setTimeout(() => finish(), Math.max(0, stop - performance.now()));
+        } else {
+            r.max_gap_ms = Math.max(r.max_gap_ms ?? 0, time - previous);
+        }
+        previous = time;
+        r.frames++;
+        if (r.frames === 1 || r.frames % 10 === 0) {
+            try {
+                const color = classify_color(video);
+                r.colors[color]++;
+                if (r.frames === 1) r.color_first = color;
+                show(r);
+            } catch (error) {
+                return finish('Color sampling failed (' + error.name + ')');
+            }
+        }
+        frame_id = video.requestVideoFrameCallback(display);
+    }
+
+    try {
+        audio = new AudioContext({ sampleRate: 48000 });
+        const analyser = audio.createAnalyser();
+        analyser.fftSize = 8192;
+        const pcm = new Float32Array(analyser.fftSize);
+        const samples = pcm.subarray(-Math.round(audio.sampleRate / 10));
+        const source = audio.createMediaElementSource(video);
+        source.connect(analyser);
+        analyser.connect(audio.destination);
+        audio.resume().catch(error => finish('Audio resume failed (' + error.name + ')'));
+        video.addEventListener('waiting', () => {
+            if (!finished && r.frames) r.stalls++;
+        });
+        video.addEventListener('ended', ended);
+        video.addEventListener('error', () => finish('Video error ' + video.error?.code));
+        first_chunk = time => { r.first_byte_ms = time - t_request; };
+        r.wall_time = new Date().toISOString();
+        t_request = performance.now();
+        player = flvjs.createPlayer({ type: 'flv', isLive: true, url },
+            { enableStashBuffer: stash === 'on', isLive: true });
+        player.on(flvjs.Events.ERROR, (type, detail, info) => {
+            finish([type, detail, info?.code].join(' ').trim());
+        });
+        player.on(flvjs.Events.LOADING_COMPLETE, ended);
+        player.attachMediaElement(video);
+        frame_id = video.requestVideoFrameCallback(display);
+        const limit = mode === 'watch' ? Math.min(duration_s, 10) : 10;
+        deadline = setTimeout(() => finish(limit === 10 ? 'no first frame in 10s' : 'no first frame during watch'),
+            Math.max(0, t_request + limit * 1000 - performance.now()));
+        audio_timer = setInterval(() => {
+            if (finished) return;
+            try {
+                analyser.getFloatTimeDomainData(pcm);
+                r.tones[classify_tone(samples, audio.sampleRate)]++;
+            } catch (error) {
+                finish('Audio sampling failed (' + error.name + ')');
+            }
+        }, 100);
+        player.load();
+        player.play().catch(error => finish('Play failed (' + error.name + ')'));
+        await done.promise;
+    } catch (error) {
+        r.wall_time ??= new Date().toISOString();
+        finish('Player setup failed (' + error.name + ')');
+    } finally {
+        first_chunk = null;
+        clearTimeout(deadline);
+        clearInterval(audio_timer);
+        if (frame_id !== undefined) video.cancelVideoFrameCallback(frame_id);
+        const quality = video.getVideoPlaybackQuality?.();
+        r.dropped = quality?.droppedVideoFrames ?? null;
+        r.extra.total_video_frames = quality?.totalVideoFrames ?? null;
+        if (player) {
+            for (const method of ['pause', 'unload', 'detachMediaElement', 'destroy']) {
+                try {
+                    player[method]();
+                } catch (error) {
+                    r.error ??= method + ' failed (' + error.name + ')';
+                }
+            }
+        }
+        if (audio) {
+            if (audio.state !== 'running') r.error ??= 'Audio context was ' + audio.state;
+            await audio.close().catch(() => { r.error ??= 'Audio close failed'; });
+        }
+        video.remove();
+    }
+    r.ok = r.first_frame_ms !== null && r.error === null;
+    return r;
+}
+
+async function post(path, record) {
+    const response = await fetch(path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record),
+    });
+    if (!response.ok) throw new Error(path + ' failed with HTTP ' + response.status);
+}
+
+try {
+    const options = parameters();
+    for (let run = 1; run <= options.runs; run++) {
+        state.textContent = options.mode + ' · run ' + run + ' / ' + options.runs;
+        const record = await measure(options, run);
+        show(record);
+        await post('/result', record);
+        if (run < options.runs) await new Promise(resolve => setTimeout(resolve, options.interval_ms));
+    }
+    state.textContent = 'Complete · ' + options.runs + ' recorded';
+    await post('/done');
+} catch (error) {
+    state.textContent = 'Probe failed · ' + error.message;
+    // A configuration or reporting error prevents the batch from completing.
+    await post('/done?failed=1').catch(() => { state.textContent += ' · server unavailable'; });
+}
+    </script>
+</body>
+</html>

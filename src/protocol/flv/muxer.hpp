@@ -14,7 +14,9 @@ constexpr std::uint8_t kFlvTagScript = 18;
 // Appends the 9-byte FLV header (audio+video flags=0x05, offset=9) + 4-byte PreviousTagSize0.
 void encode_flv_header(std::string& out);
 
-// Appends 11-byte FLV Tag header + raw packet payload + 4-byte PreviousTagSize.
+// Appends 11-byte FLV Tag header + packet payload + 4-byte PreviousTagSize. Script tags drop a
+// leading AMF0 "@setDataFrame" string so the tag starts at "onMetaData"; the shared payload is
+// never modified.
 bool encode_flv_tag(const media::MediaPacket& packet, std::string& out);
 
 // Wraps data in one HTTP/1.1 chunk: "<hex-size>\r\n<data>\r\n".

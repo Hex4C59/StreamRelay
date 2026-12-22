@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -150,6 +151,87 @@ TEST(FlvMuxer, AC02HttpChunkedEncodingAndHeaders) {
     encode_http_chunk("0123456789abcdef", chunk);  // 16 bytes = 0x10
     EXPECT_EQ(chunk, "10\r\n0123456789abcdef\r\n");
     EXPECT_EQ(http_chunk_terminator(), "0\r\n\r\n");
+}
+
+namespace {
+
+// Appends an AMF0 short string marker (0x02), big-endian u16 length and bytes.
+void append_amf0_string(std::string_view text, PayloadBuffer& out) {
+    out.push_back(0x02);
+    out.push_back(static_cast<std::uint8_t>((text.size() >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(text.size() & 0xFFu));
+    out.insert(out.end(), text.begin(), text.end());
+}
+
+// onMetaData ECMA array with one key "width" = 1280.0 (IEEE-754 0x4094000000000000).
+PayloadBuffer make_on_metadata_body() {
+    PayloadBuffer out;
+    append_amf0_string("onMetaData", out);
+    const PayloadBuffer array = {
+        0x08, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x05, 'w', 'i', 'd', 't', 'h',
+        0x00, 0x40, 0x94, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x09,
+    };
+    out.insert(out.end(), array.begin(), array.end());
+    return out;
+}
+
+std::string expected_script_tag(const PayloadBuffer& body) {
+    const auto size = static_cast<std::uint32_t>(body.size());
+    std::string out;
+    out.push_back(0x12);
+    out.push_back(static_cast<char>((size >> 16) & 0xFFu));
+    out.push_back(static_cast<char>((size >> 8) & 0xFFu));
+    out.push_back(static_cast<char>(size & 0xFFu));
+    out.append(7, '\0');  // Timestamp 0 + extended 0 + StreamID 0
+    out.append(reinterpret_cast<const char*>(body.data()), body.size());
+    const std::uint32_t prev = 11u + size;
+    out.push_back(static_cast<char>((prev >> 24) & 0xFFu));
+    out.push_back(static_cast<char>((prev >> 16) & 0xFFu));
+    out.push_back(static_cast<char>((prev >> 8) & 0xFFu));
+    out.push_back(static_cast<char>(prev & 0xFFu));
+    return out;
+}
+
+MediaPacket make_script_packet(PayloadBuffer payload) {
+    MediaPacket script;
+    script.track = Track::kData;
+    script.codec = Codec::kMetadata;
+    script.kind = PacketKind::kMetadata;
+    script.dts_ms = 0;
+    script.payload = std::make_shared<PayloadBuffer>(std::move(payload));
+    return script;
+}
+
+}  // namespace
+
+TEST(FlvMuxer, M15AC01ScriptTagStripsSetDataFrame) {
+    PayloadBuffer raw;
+    append_amf0_string("@setDataFrame", raw);
+    const PayloadBuffer body = make_on_metadata_body();
+    raw.insert(raw.end(), body.begin(), body.end());
+    const PayloadBuffer original = raw;
+    const MediaPacket script = make_script_packet(raw);
+
+    std::string out;
+    ASSERT_TRUE(encode_flv_tag(script, out));
+    EXPECT_EQ(out, expected_script_tag(body));
+    EXPECT_EQ(*script.payload, original);
+}
+
+TEST(FlvMuxer, M15AC02ScriptTagWithoutPrefixUnchanged) {
+    PayloadBuffer truncated = {0x02, 0x00, 0x0D, '@', 's', 'e', 't'};
+    PayloadBuffer other_name;
+    append_amf0_string("@setOtherData", other_name);  // 13 bytes, not @setDataFrame
+    other_name.push_back(0x05);                        // AMF0 null
+    const std::vector<PayloadBuffer> samples = {make_on_metadata_body(), truncated, other_name};
+
+    for (const auto& sample : samples) {
+        std::string out;
+        ASSERT_TRUE(encode_flv_tag(make_script_packet(sample), out));
+        EXPECT_EQ(out, expected_script_tag(sample));
+    }
 }
 
 TEST(FlvHttpParser, AC03AC04SegmentedParsingStreamKeyAndErrorRejection) {
