@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-21）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)与 M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)均已验收并归档。尚未实现 HTTP-FLV 播放出口。
+**当前进度（2026-12-22）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)与 M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)均已验收并归档。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M1.3 已归档（[验证记录](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)），准备 M1.4 HTTP-FLV 播放与慢读隔离提案，完成后即可用真实播放器看画面。
+**下一步**　M1.4 已归档（[验证记录](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)），准备 M1.5 真实单路端到端验收（OBS 推流 + VLC / flv.js 实机拉流与首帧 P95 ≤ 500 ms 统计）。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -46,9 +46,9 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M1.4 HTTP-FLV 播放与慢读隔离
 
-- [ ] 输出 HTTP Chunked 响应、FLV Header、Script、Video、Audio Tag 和 PreviousTagSize。记录每个连接的发送位置，设置队列硬上限和写超时。
-- [ ] **验收**　用独立样本核对字节序、长度和时间戳。中途加入能从缓存接上直播。让一位观众停止读取，超过硬上限或写超时只断开该连接，发布者和正常观众继续收发。短写后从原偏移续写，不跳过已发出一部分的数据块。
-- [ ] **对接资料**　在 [README](README.md) 写明实测版本、启动配置、RTMP 推流与 HTTP-FLV 播放地址的对应样例、支持的编码，以及找不到流、等待超时、重复发布和断流时对端实际看到的结果。
+- [x] 输出 HTTP Chunked 响应、FLV Header、Script、Video、Audio Tag 和 PreviousTagSize。记录每个连接的发送位置，设置队列硬上限和写超时。
+- [x] **验收**　用独立样本核对字节序、长度和时间戳。中途加入能从缓存接上直播。让一位观众停止读取，超过硬上限或写超时只断开该连接，发布者和正常观众继续收发。短写后从原偏移续写，不跳过已发出一部分的数据块。
+- [x] **对接资料**　在 [README](README.md) 写明实测版本、启动配置、RTMP 推流与 HTTP-FLV 播放地址的对应样例、支持的编码，以及找不到流、等待超时、重复发布和断流时对端实际看到的结果。
 
 ### M1.5 真实单路独立验收
 
