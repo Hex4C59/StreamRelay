@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)与 M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)均已验收并归档。
+**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立路线图 M0–M3 全部收官。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M3.1 边缘按需回源与故障恢复已验收并归档（见[归档记录](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)），准备进入 M3.2 持续收流容量压测工具与调优报告（`tools/` 压测工具与千级并发容量验收）。
+**下一步**　StreamRelay 独立里程碑（M0–M3.2）全部验收并归档（千级并发调优结果见 [M3.2 调优报告](docs/m3.2-tuning-report.md)），后续可按需开展[可选的下游互通验证](#可选的下游互通验证)（与 LiveMesh 联调及 M4 双侧压测）或针对 M1.5 VLC 首帧缓冲做专项优化。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -84,10 +84,10 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M3.2 再测持续收流容量
 
-- [ ] 在 `tools/` 实现可控制并发数、建连速率、消费速度和运行时长的压测工具。覆盖单流多观众、多流分散及慢读场景。
-- [ ] 输出可复现的调优报告，列出硬件、内核、带宽、构建参数、编码参数、负载模型、命令、瓶颈和优化前后结果。
+- [x] 在 `tools/` 实现可控制并发数、建连速率、消费速度和运行时长的压测工具。覆盖单流多观众、多流分散及慢读场景。
+- [x] 输出可复现的调优报告，列出硬件、内核、带宽、构建参数、编码参数、负载模型、命令、瓶颈和优化前后结果。
 
-**验收**　以 1 路推流、至少 1,000 路实际持续读流为目标，先核算出口带宽，再报告稳定连接数、吞吐、CPU、RSS、首帧 P50/P95/P99、断连原因和回源连接数。与 LiveMesh M4 联测时，分别列出业务在线人数、实际收流人数和两侧资源消耗。
+**验收**　以 1 路推流、至少 1,000 路实际持续读流为目标，先核算出口带宽，再报告稳定连接数、吞吐、CPU、RSS、首帧 P50/P95/P99、断连原因和回源连接数。与 LiveMesh M4 联测时，分别列出业务在线人数、实际收流人数和两侧资源消耗。（2026-12-23 基于四套预设 70/70、`build/server` 9/9 及四组 1,000 路稳态实测全达标验收归档，单流 1,000 路持续出口 `1008.24 Mbps`、RSS 峰值 `13.46 MiB`、TTFF P95 `7.81 ms`、Origin-Edge 回源建连数 `1`，详见 [M3.2 调优报告](docs/m3.2-tuning-report.md) 与[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）
 
 ## 可选的下游互通验证
 

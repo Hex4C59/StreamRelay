@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M3.1 边缘按需回源与故障恢复已归档**　Linux 主程序支持 Origin（`--rtmp` / `--role origin`）与 Edge（`--role edge --origin <host:port>`）两种部署模式：Origin 接收 RTMP 推流并经有界分级内存池（`64 MiB` 硬上限）、H.264/AAC 解帧与 GOP 缓存在同一 `--http-port` 上并行提供基于 `sendmsg` 零拷贝分散写的 HTTP-FLV（含慢读高低水位 `128 KiB / 512 KiB` 按 GOP 跳帧恢复与 `2 MiB` 硬上限/超时隔离）与手写 188 字节 MPEG-TS 内存 HLS 播放；Edge 仅监听 `--http-port`，通过手写增量 HTTP-FLV 回源客户端实现按需拉流、Singleflight 合并、并发上限控制、指数退避抖动、宽限期重入复用与旧代次回调隔离。
+**M0–M3.2 独立里程碑全部验收归档**　Linux 主程序支持 Origin（`--rtmp` / `--role origin`）与 Edge（`--role edge --origin <host:port>`）两种部署模式：Origin 接收 RTMP 推流并经有界分级内存池（`64 MiB` 硬上限）、H.264/AAC 解帧与 GOP 缓存在同一 `--http-port` 上并行提供基于 `sendmsg` 零拷贝分散写的 HTTP-FLV（含慢读高低水位 `128 KiB / 512 KiB` 按 GOP 跳帧恢复与 `2 MiB` 硬上限/超时隔离）与手写 188 字节 MPEG-TS 内存 HLS 播放；Edge 仅监听 `--http-port`，实现按需回源、Singleflight 合并、并发上限控制、退避抖动、宽限期重入与旧代次隔离；经 M3.2 自研 `epoll` 压测工具实测，单流 1,000 路持续读流稳定出口 `1008.24 Mbps`、RSS 峰值 `13.46 MiB`、TTFF P95 `7.81 ms`，Origin-Edge 千级并发回源建连数严格为 `1`。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md) · [内存池与慢读恢复规格](openspec/specs/memory-pool-and-slow-reader/spec.md) · [HLS 播放规格](openspec/specs/hls-playback/spec.md) · [边缘回源规格](openspec/specs/edge-origin-relay/spec.md)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [M3.2 调优报告](docs/m3.2-tuning-report.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md) · [内存池与慢读恢复规格](openspec/specs/memory-pool-and-slow-reader/spec.md) · [HLS 播放规格](openspec/specs/hls-playback/spec.md) · [边缘回源规格](openspec/specs/edge-origin-relay/spec.md) · [容量压测规格](openspec/specs/capacity-loadtest/spec.md)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
@@ -88,3 +88,18 @@ cmake --build build/server --parallel 4
 | `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked 封装与客户端解封装、零拷贝 FLV Tag/PreviousTagSize 分散写、统一 HTTP 播放路由与慢读恢复/硬上限隔离 |
 | `src/protocol/hls/` | 已实现手写 Annex B/ADTS、188 字节 MPEG-TS（PAT/PMT/CRC32/PES/PCR）、内存切片与滑动 M3U8 |
 | `src/cluster/` | 已实现 Origin/Edge 按需回源状态机、并发请求合并、退避抖动、宽限期重入、HLS 租约续期与旧代次隔离 |
+| `tools/` | 独立 C++17 `epoll` 压测工具（`streamrelay_loadtest`）、M3.2 编排与 `/proc` 采样脚本（`run_m32_bench.py`）、M1.5 实机探针与 GoogleTest 准备脚本 |
+
+## 容量压测与调优（M3.2）
+
+构建 Release 服务端与独立压测工具后，可一键复现单流 1,000 路、10 流分散、5% 慢读混合及 Origin-Edge 1,000 路回源四组场景（完整环境、瓶颈与优化前后对比见 [M3.2 调优报告](docs/m3.2-tuning-report.md)）：
+
+```sh
+cmake -S . -B build/server -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build/server --parallel 4
+python3 tools/run_m32_bench.py \
+  --server ./build/server/streamrelay \
+  --loadtest ./build/server/streamrelay_loadtest \
+  --workers 4 --viewers 1000 --bitrate-kbps 1000 --connect-rate 250 --duration-sec 20 \
+  --json-out build/server/m32_optimized.json
+```
