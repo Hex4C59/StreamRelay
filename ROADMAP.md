@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）与 M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)均已验收并归档。
+**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)与 M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)均已验收并归档。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M2.1 多观众共享与慢读恢复已验收并归档（[归档记录](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)），准备进入 M2.2 HLS 切片与播放（Annex B、ADTS、PES、PAT/PMT、PCR、188 字节 TS 与滑动 M3U8）。
+**下一步**　M2 全部完成（M2.2 HLS 切片与播放已验收并归档，见[归档记录](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)），准备进入 M3.1 边缘按需回源与故障恢复（Origin/Edge 模式、请求合并、宽限期重入与旧代次隔离）。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -68,10 +68,10 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M2.2 HLS 切片与播放
 
-- [ ] 手写 Annex B、ADTS、PES、PAT/PMT、PCR 和 188 字节 TS 包，维护 PID 连续计数与时间戳。
-- [ ] 以 IDR 切片，发布内存 TS 和滑动 M3U8，处理索引更新、分片淘汰及流重启。
+- [x] 手写 Annex B、ADTS、PES、PAT/PMT、PCR 和 188 字节 TS 包，维护 PID 连续计数与时间戳。
+- [x] 以 IDR 切片，发布内存 TS 和滑动 M3U8，处理索引更新、分片淘汰及流重启。
 
-**验收**　逐包校验 TS 长度、同步字节、表校验和与时间戳。跨多个播放窗口拉取 HLS，索引指向已发布片段，在途下载不受淘汰影响。同一路推流同时播放 HTTP-FLV 和 HLS，核对两种输出都能跨越一次重新发布，分别记录重连行为。
+**验收**　逐包校验 TS 长度、同步字节、表校验和与时间戳。跨多个播放窗口拉取 HLS，索引指向已发布片段，在途下载不受淘汰影响。同一路推流同时播放 HTTP-FLV 和 HLS，核对两种输出都能跨越一次重新发布，分别记录重连行为。（2026-12-23 基于四套预设 60/60 与 `build/server` 8/8 进程测试全绿验收归档，见[归档记录](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)）
 
 ## M3 · Edge-Origin 与千级并发
 
