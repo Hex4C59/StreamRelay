@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M2.2 HLS 切片与播放已归档**　Linux 主程序支持显式 `--rtmp` 推流接入、有界分级内存池（`64 MiB` 硬上限）、H.264/AAC 解帧与 GOP 缓存，在同一 `--http-port` 上同时提供基于 `sendmsg` 零拷贝分散写的 HTTP/1.1 Chunked FLV 播放出口（含慢读高低水位 `128 KiB / 512 KiB` 按 GOP 跳帧恢复与 `2 MiB` 硬上限/超时隔离）以及手写 188 字节 MPEG-TS 内存切片与滑动 M3U8 播放出口。
+**M3.1 边缘按需回源与故障恢复已归档**　Linux 主程序支持 Origin（`--rtmp` / `--role origin`）与 Edge（`--role edge --origin <host:port>`）两种部署模式：Origin 接收 RTMP 推流并经有界分级内存池（`64 MiB` 硬上限）、H.264/AAC 解帧与 GOP 缓存在同一 `--http-port` 上并行提供基于 `sendmsg` 零拷贝分散写的 HTTP-FLV（含慢读高低水位 `128 KiB / 512 KiB` 按 GOP 跳帧恢复与 `2 MiB` 硬上限/超时隔离）与手写 188 字节 MPEG-TS 内存 HLS 播放；Edge 仅监听 `--http-port`，通过手写增量 HTTP-FLV 回源客户端实现按需拉流、Singleflight 合并、并发上限控制、指数退避抖动、宽限期重入复用与旧代次回调隔离。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md) · [内存池与慢读恢复规格](openspec/specs/memory-pool-and-slow-reader/spec.md) · [HLS 播放规格](openspec/specs/hls-playback/spec.md)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md) · [内存池与慢读恢复规格](openspec/specs/memory-pool-and-slow-reader/spec.md) · [HLS 播放规格](openspec/specs/hls-playback/spec.md) · [边缘回源规格](openspec/specs/edge-origin-relay/spec.md)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
@@ -40,12 +40,16 @@ cmake --build build/server --parallel 4
 
 ## 启动参数
 
-必须显式指定 `--rtmp`，只接受以下可选的十进制整数参数。缺值、重复、越界、未知选项（含已移除的 `--echo`）或带符号的值均以 `START_FAILED` 非零退出。
+支持 Origin 与 Edge 两种模式：Origin 模式需显式指定 `--rtmp` 或 `--role origin`；Edge 模式需指定 `--role edge --origin <host:port>`（仅监听 `--http-port`，不监听 RTMP 端口）。缺值、重复、越界、角色冲突或未知选项均以 `START_FAILED` 非零退出。
 
 | 参数 | 范围 | 默认值 |
 | --- | --- | --- |
-| `--port` | 0 至 65535，0 自动分配（RTMP 推流端口） | 1935 |
-| `--http-port` | 0 至 65535，0 自动分配（HTTP-FLV 播放端口） | 8080 |
+| `--role` | `origin` 或 `edge`（`--rtmp` 等价于 `--role origin`） | `origin` |
+| `--origin` | `<host:port>`（仅 Edge 模式必填，端口 1 至 65535） | 无 |
+| `--origin-grace-ms` | 50 至 300000（Edge 无人观看宽限期毫秒） | 5000 |
+| `--origin-max-concurrent` | 1 至 1024（Edge 节点最大并发回源路数） | 64 |
+| `--port` | 0 至 65535，0 自动分配（Origin RTMP 推流端口） | 1935 |
+| `--http-port` | 0 至 65535，0 自动分配（HTTP-FLV / HLS 播放端口） | 8080 |
 | `--workers` | 1 至 32 | 2 |
 | `--idle-timeout-ms` | 1 至 3600000 | 30000 |
 | `--write-timeout-ms` | 1 至 3600000 | 5000 |
@@ -72,15 +76,15 @@ cmake --build build/server --parallel 4
 
 在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
 ## 目录与能力
 
 | 模块 | 当前职责或计划 |
 | --- | --- |
-| `src/main.cpp`、`src/net/` | 启动参数、信号、双监听主从 Reactor、非阻塞连接、`sendmsg` 分散写队列、跨线程代次安全投递与限时停机 |
+| `src/main.cpp`、`src/net/` | 启动参数（Origin/Edge）、信号、单/双监听主从 Reactor、非阻塞连接、`sendmsg` 分散写队列、跨线程代次安全投递与限时停机 |
 | `src/protocol/rtmp/` | 已实现简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥 |
 | `src/media/` | 已实现统一只读 MediaPacket、有界分级内存池、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅、非阻塞冷流等待与慢读高低水位/GOP 跳帧恢复 |
-| `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked、零拷贝 FLV Tag/PreviousTagSize 分散写封装、统一 HTTP 播放路由与慢读恢复/硬上限隔离 |
+| `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked 封装与客户端解封装、零拷贝 FLV Tag/PreviousTagSize 分散写、统一 HTTP 播放路由与慢读恢复/硬上限隔离 |
 | `src/protocol/hls/` | 已实现手写 Annex B/ADTS、188 字节 MPEG-TS（PAT/PMT/CRC32/PES/PCR）、内存切片与滑动 M3U8 |
-| `src/cluster/` | 计划实现 Origin/Edge 按需回源与请求合并 |
+| `src/cluster/` | 已实现 Origin/Edge 按需回源状态机、并发请求合并、退避抖动、宽限期重入、HLS 租约续期与旧代次隔离 |

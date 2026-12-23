@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)与 M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)均已验收并归档。
+**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)与 M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)均已验收并归档。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -23,7 +23,7 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　M2 全部完成（M2.2 HLS 切片与播放已验收并归档，见[归档记录](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)），准备进入 M3.1 边缘按需回源与故障恢复（Origin/Edge 模式、请求合并、宽限期重入与旧代次隔离）。
+**下一步**　M3.1 边缘按需回源与故障恢复已验收并归档（见[归档记录](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)），准备进入 M3.2 持续收流容量压测工具与调优报告（`tools/` 压测工具与千级并发容量验收）。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -77,10 +77,10 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### M3.1 先验证回源归属与故障恢复
 
-- [ ] 增加 Origin / Edge 模式和上游地址配置，完成按需回源、上游解封装、本地复用与无人观看超时释放。
-- [ ] 按流合并并发请求，加入等待期限、回源并发限制、退避和抖动。验证断流、旧回调、宽限期内重入和 HLS 请求间隙。
+- [x] 增加 Origin / Edge 模式和上游地址配置，完成按需回源、上游解封装、本地复用与无人观看超时释放。
+- [x] 按流合并并发请求，加入等待期限、回源并发限制、退避和抖动。验证断流、旧回调、宽限期内重入和 HLS 请求间隙。
 
-**验收**　同一 Edge 上同流并发首次订阅只触发一次上游建连。源站故障时无并发重复重试，宽限期内重入复用原连接，无人观看且宽限到期后上游连接归零。单独注入旧代次的回调，不能污染已重建的流。
+**验收**　同一 Edge 上同流并发首次订阅只触发一次上游建连。源站故障时无并发重复重试，宽限期内重入复用原连接，无人观看且宽限到期后上游连接归零。单独注入旧代次的回调，不能污染已重建的流。（2026-12-23 基于四套预设 69/69 与 `build/server` 9/9 双进程集成测试全绿验收归档，见[归档记录](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)）
 
 ### M3.2 再测持续收流容量
 
