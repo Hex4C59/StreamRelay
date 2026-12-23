@@ -50,6 +50,7 @@ struct AsyncSubscribeResult {
 struct StreamHubConfig {
     GopCacheConfig cache_config{};
     std::chrono::milliseconds default_wait_timeout{5000};
+    std::shared_ptr<PayloadPool> payload_pool;
 };
 
 class StreamHub {
@@ -85,6 +86,7 @@ public:
     bool is_stream_active(const std::string& stream_key) const;
     std::size_t subscriber_count(const std::string& stream_key) const;
     std::size_t waiter_count(const std::string& stream_key) const;
+    std::shared_ptr<PayloadPool> payload_pool() const { return config_.payload_pool; }
 
 private:
     struct StreamState;

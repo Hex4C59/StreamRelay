@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/slow_reader.hpp"
 #include "media/stream_hub.hpp"
 #include "net/session.hpp"
 
@@ -43,7 +44,8 @@ bool normalize_http_stream_key(std::string_view host, std::string_view target,
 class HttpFlvSession final : public Session {
 public:
     explicit HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
-                            std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000));
+                            std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
+                            media::SlowReaderConfig slow_reader_config = {});
     ~HttpFlvSession() override;
 
     void on_open(const SessionContext& ctx) override;
@@ -56,6 +58,7 @@ private:
 
     std::shared_ptr<media::StreamHub> hub_;
     std::chrono::milliseconds wait_timeout_;
+    media::SlowReaderConfig slow_reader_config_;
     SessionContext ctx_;
     HttpRequestParser parser_;
 
@@ -70,6 +73,7 @@ private:
 
 SessionFactory make_http_flv_session_factory(
     std::shared_ptr<media::StreamHub> hub,
-    std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000));
+    std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
+    media::SlowReaderConfig slow_reader_config = {});
 
 }  // namespace streamrelay::flv

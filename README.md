@@ -2,9 +2,9 @@
 
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
-**M1.4 HTTP-FLV 播放已归档，M1.5 真实单路独立验证已完成（待开发者验收）**　Linux 主程序支持显式 `--rtmp` 推流接入、H.264/AAC 解帧与 GOP 缓存，以及 HTTP/1.1 Chunked FLV 播放出口（含慢读硬上限/写超时隔离与 Script Tag `@setDataFrame` 剥离）。详见 [M1.5 实机验收报告](docs/m1.5-acceptance.md)。
+**M2.1 多观众共享与慢读恢复已归档**　Linux 主程序支持显式 `--rtmp` 推流接入、有界分级内存池（`64 MiB` 硬上限）、H.264/AAC 解帧与 GOP 缓存，以及基于 `sendmsg` 零拷贝分散写的 HTTP/1.1 Chunked FLV 播放出口（含慢读高低水位 `128 KiB / 512 KiB` 按 GOP 跳帧恢复、配置重发与 `2 MiB` 硬上限/超时隔离）。
 
-[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md)
+[基线记录](docs/baseline.md) · [开发制度](docs/development.md) · [恢复 OpenSpec](docs/development.md#恢复本地工具) · [路线图](ROADMAP.md) · [M1.5 验收报告](docs/m1.5-acceptance.md) · [进程生命周期规格](openspec/specs/server-lifecycle/spec.md) · [TCP 连接规格](openspec/specs/tcp-connections/spec.md) · [RTMP 推流规格](openspec/specs/rtmp-ingest/spec.md) · [媒体与 GOP 缓存规格](openspec/specs/media-gop-cache/spec.md) · [HTTP-FLV 播放规格](openspec/specs/http-flv-playback/spec.md) · [内存池与慢读恢复规格](openspec/specs/memory-pool-and-slow-reader/spec.md)
 
 StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITECTURE.md#与业务应用的边界)。
 
@@ -59,27 +59,27 @@ cmake --build build/server --parallel 4
 | 非法请求 / 路径穿越 / 超长头 | HTTP `400 Bad Request`（非 GET/OPTIONS 返回 `405 Method Not Allowed`）并关闭连接 |
 | CORS 预检 `OPTIONS` | HTTP `204 No Content`（含 `Access-Control-Allow-Origin: *`） |
 | 推流正常结束 | 观众收到 HTTP Chunked 终止块 `0\r\n\r\n` 后干净关闭（实测 VLC 触发 `EndReached`，flv.js 触发 `LOADING_COMPLETE`/`ended`） |
-| 观众停读（慢连接） | 超过单连接 `2 MiB` 发送队列硬上限或 `write-timeout-ms` 时仅断开该观众，发布者与正常观众不受影响 |
+| 观众停读（慢连接） | 队列超过高水位 `512 KiB` 时保留已部分写出的队头并丢弃待发旧帧，等待队列回落至低水位 `128 KiB` 且新 IDR 到达后自动重发最新 Sequence Header 恢复；超过 `2 MiB` 硬上限、`write-timeout-ms` 或等待 IDR 超 `10 s` 时仅断开该观众并归零内存池占用，发布者与正常观众不受影响 |
 
 ### 正常停机与资源上限
 
 收到 SIGINT 或 SIGTERM 后停止接入和读取，只发送已经进入待发队列的内容。标准错误显示 `DRAINING`。所有工作线程共用首次停机起算的 2 秒期限，队列空即提前关闭。到期仍无法发送时报告 `drain_timeout`，放弃余量并正常退出。重复信号不会延长等待。
 
-接入上限为 256 条，含待交接连接。每个工作线程普通任务最多 64 项、跨线程定向出站任务最多 2048 项。RTMP 连接输出上限 256 KiB，HTTP-FLV 播放连接输出上限 2 MiB；HTTP 请求头上限 8 KiB。RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
+接入上限为 256 条，含待交接连接。每个工作线程普通任务最多 64 项、跨线程定向出站任务最多 2048 项、零拷贝工作任务最多 4096 项。媒体负载由全局有界分级内存池分配（`2 KiB` / `16 KiB` / `64 KiB` / `256 KiB` 四档，总硬上限 `64 MiB`），HTTP-FLV 多观众通过 `sendmsg` 零拷贝共享只读负载。RTMP 连接输出上限 256 KiB，HTTP-FLV 播放连接慢读高低水位 `128 KiB / 512 KiB`、硬上限 `2 MiB`、IDR 等待上限 `10 s`；HTTP 请求头上限 8 KiB。RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
 
 ## 准备单元测试环境
 
 在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
 ## 目录与能力
 
 | 模块 | 当前职责或计划 |
 | --- | --- |
-| `src/main.cpp`、`src/net/` | 启动参数、信号、双监听主从 Reactor、非阻塞连接、跨线程定向投递与限时停机 |
+| `src/main.cpp`、`src/net/` | 启动参数、信号、双监听主从 Reactor、非阻塞连接、`sendmsg` 分散写队列、跨线程代次安全投递与限时停机 |
 | `src/protocol/rtmp/` | 已实现简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥 |
-| `src/media/` | 已实现统一只读 MediaPacket、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅与非阻塞冷流等待；M2 补充内存池与慢读跳帧 |
-| `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked、FLV Header/Tag/PreviousTagSize 封装、最小请求解析与慢读硬上限/写超时隔离 |
+| `src/media/` | 已实现统一只读 MediaPacket、有界分级内存池、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅、非阻塞冷流等待与慢读高低水位/GOP 跳帧恢复 |
+| `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked、零拷贝 FLV Tag/PreviousTagSize 分散写封装、最小请求解析与慢读恢复/硬上限隔离 |
 | `src/protocol/hls/` | 计划实现 MPEG-TS、内存切片和 M3U8 |
 | `src/cluster/` | 计划实现 Origin/Edge 按需回源与请求合并 |

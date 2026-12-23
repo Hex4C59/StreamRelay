@@ -36,7 +36,8 @@ struct StreamHub::WaiterState {
 };
 
 struct StreamHub::StreamState {
-    explicit StreamState(GopCacheConfig cache_config) : cache(cache_config) {}
+    StreamState(GopCacheConfig cache_config, std::shared_ptr<PayloadPool> pool)
+        : demuxer(std::move(pool)), cache(cache_config) {}
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -49,7 +50,11 @@ struct StreamHub::StreamState {
     std::unordered_map<std::uint64_t, std::shared_ptr<WaiterState>> waiters;
 };
 
-StreamHub::StreamHub(StreamHubConfig config) : config_(config) {}
+StreamHub::StreamHub(StreamHubConfig config) : config_(std::move(config)) {
+    if (!config_.payload_pool) {
+        config_.payload_pool = std::make_shared<PayloadPool>();
+    }
+}
 
 StreamHub::~StreamHub() {
     std::vector<std::shared_ptr<StreamState>> all_streams;
@@ -98,7 +103,7 @@ std::shared_ptr<StreamHub::StreamState> StreamHub::get_or_create_stream(
     std::lock_guard<std::mutex> lock(hub_mutex_);
     auto& ptr = streams_[stream_key];
     if (!ptr) {
-        ptr = std::make_shared<StreamState>(config_.cache_config);
+        ptr = std::make_shared<StreamState>(config_.cache_config, config_.payload_pool);
     }
     return ptr;
 }

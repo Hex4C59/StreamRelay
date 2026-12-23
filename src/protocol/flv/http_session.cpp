@@ -142,8 +142,11 @@ bool normalize_http_stream_key(std::string_view host, std::string_view target,
 }
 
 HttpFlvSession::HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
-                               std::chrono::milliseconds wait_timeout)
-    : hub_(std::move(hub)), wait_timeout_(wait_timeout) {}
+                               std::chrono::milliseconds wait_timeout,
+                               media::SlowReaderConfig slow_reader_config)
+    : hub_(std::move(hub)),
+      wait_timeout_(wait_timeout),
+      slow_reader_config_(slow_reader_config) {}
 
 HttpFlvSession::~HttpFlvSession() {
     on_close();
@@ -205,6 +208,118 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
 
     auto alive = alive_;
     auto streaming = streaming_;
+
+    if (ctx_.post_task) {
+        auto post_task = ctx_.post_task;
+        auto policy = std::make_shared<media::SlowReaderPolicy>(slow_reader_config_);
+
+        auto on_ready = [alive, streaming, post_task](std::uint64_t) {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            streaming->store(true, std::memory_order_release);
+            (void)post_task([alive](ConnectionWriter& writer) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                std::string head = build_http_flv_response_headers();
+                std::string flv_hdr;
+                encode_flv_header(flv_hdr);
+                encode_http_chunk(flv_hdr, head);
+                writer.push_unit(encode_raw_bytes_unit(std::move(head), /*droppable=*/false));
+            });
+        };
+
+        auto on_packet = [alive, post_task, policy](const media::MediaPacket& pkt) {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            // Capture MediaPacket by value: shares PayloadPtr with zero payload byte copy.
+            (void)post_task([alive, policy, pkt](ConnectionWriter& writer) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                const auto decision = policy->on_packet(pkt, writer.queued_bytes());
+                if (decision.disconnect) {
+                    alive->store(false, std::memory_order_release);
+                    writer.close_now(
+                        media::slow_reader_disconnect_reason_name(decision.disconnect_reason));
+                    return;
+                }
+                if (decision.drop_pending_units) {
+                    (void)writer.drop_pending_droppable();
+                }
+                if (decision.resend_video_config && policy->latest_video_config().has_value()) {
+                    SendUnit cfg_unit;
+                    if (encode_flv_tag_unit(*policy->latest_video_config(), cfg_unit,
+                                            /*droppable=*/false, decision.config_dts_ms)) {
+                        writer.push_unit(std::move(cfg_unit));
+                    }
+                }
+                if (decision.resend_audio_config && policy->latest_audio_config().has_value()) {
+                    SendUnit cfg_unit;
+                    if (encode_flv_tag_unit(*policy->latest_audio_config(), cfg_unit,
+                                            /*droppable=*/false, decision.config_dts_ms)) {
+                        writer.push_unit(std::move(cfg_unit));
+                    }
+                }
+                if (decision.send_packet) {
+                    const bool droppable = (pkt.kind == media::PacketKind::kMediaFrame);
+                    SendUnit unit;
+                    if (encode_flv_tag_unit(pkt, unit, droppable, decision.output_dts_ms)) {
+                        writer.push_unit(std::move(unit));
+                    }
+                }
+            });
+        };
+
+        auto on_end = [alive, post_task](std::uint64_t) {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            (void)post_task([alive](ConnectionWriter& writer) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                writer.push_unit(encode_raw_bytes_unit(std::string(http_chunk_terminator()),
+                                                       /*droppable=*/false));
+                writer.close_after_flush();
+            });
+        };
+
+        auto on_timeout = [alive, post_task]() {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            (void)post_task([alive](ConnectionWriter& writer) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                writer.push_unit(encode_raw_bytes_unit(
+                    build_http_simple_response(504, "Gateway Timeout", "stream start timeout\n"),
+                    /*droppable=*/false));
+                writer.close_after_flush();
+            });
+        };
+
+        const auto res = hub_->subscribe_async(stream_key_, std::move(on_ready),
+                                               std::move(on_packet), std::move(on_end),
+                                               std::move(on_timeout), wait_timeout_);
+        if (res.status == media::AsyncSubscribeStatus::kNotFound ||
+            res.status == media::AsyncSubscribeStatus::kStreamEnded) {
+            sink.send(build_http_simple_response(404, "Not Found", "stream not found\n"));
+            return SessionAction::kClose;
+        }
+
+        subscriber_id_ = res.subscriber_id;
+        subscribed_.store(true, std::memory_order_release);
+        if (res.status == media::AsyncSubscribeStatus::kSubscribed) {
+            streaming_->store(true, std::memory_order_release);
+        }
+        return SessionAction::kContinue;
+    }
+
+    // Legacy fallback for unit tests that inject only ctx_.post.
     auto post = ctx_.post;
     auto send_fn = [alive, post](std::string bytes, bool close_after) {
         if (!alive->load(std::memory_order_acquire) || !post) {
@@ -271,9 +386,10 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
 }
 
 SessionFactory make_http_flv_session_factory(std::shared_ptr<media::StreamHub> hub,
-                                             std::chrono::milliseconds wait_timeout) {
-    return [hub = std::move(hub), wait_timeout] {
-        return std::make_unique<HttpFlvSession>(hub, wait_timeout);
+                                             std::chrono::milliseconds wait_timeout,
+                                             media::SlowReaderConfig slow_reader_config) {
+    return [hub = std::move(hub), wait_timeout, slow_reader_config] {
+        return std::make_unique<HttpFlvSession>(hub, wait_timeout, slow_reader_config);
     };
 }
 

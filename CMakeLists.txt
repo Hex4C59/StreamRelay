@@ -44,6 +44,8 @@ configure_target(streamrelay_rtmp)
 add_library(streamrelay_media STATIC
     src/media/codec.cpp
     src/media/gop_cache.cpp
+    src/media/payload_pool.cpp
+    src/media/slow_reader.cpp
     src/media/stream_hub.cpp)
 target_include_directories(streamrelay_media PUBLIC src)
 target_link_libraries(streamrelay_media PUBLIC Threads::Threads)
@@ -83,6 +85,11 @@ if(BUILD_TESTING)
     target_link_libraries(flv_tests PRIVATE streamrelay_flv GTest::gtest_main)
     configure_target(flv_tests)
     gtest_discover_tests(flv_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(pool_slow_reader_tests tests/pool_slow_reader_test.cpp)
+    target_link_libraries(pool_slow_reader_tests PRIVATE streamrelay_flv streamrelay_media streamrelay_network GTest::gtest_main)
+    configure_target(pool_slow_reader_tests)
+    gtest_discover_tests(pool_slow_reader_tests PROPERTIES TIMEOUT 15)
 
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle

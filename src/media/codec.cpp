@@ -1,6 +1,7 @@
 #include "media/codec.hpp"
 
 #include <array>
+#include <utility>
 
 namespace streamrelay::media {
 namespace {
@@ -22,9 +23,12 @@ constexpr std::array<std::uint32_t, 13> kAacSampleRates = {
     22050, 16000, 12000, 11025, 8000, 7350,
 };
 
-PayloadPtr make_payload(const std::uint8_t* data, std::size_t size) {
-    auto buf = std::make_shared<PayloadBuffer>(data, data + size);
-    return buf;
+PayloadPtr make_payload(const std::uint8_t* data, std::size_t size,
+                        const std::shared_ptr<PayloadPool>& pool) {
+    if (pool) {
+        return pool->allocate_copy(data, size);
+    }
+    return std::make_shared<PayloadBuffer>(data, data + size);
 }
 
 std::uint16_t read_be16(const std::uint8_t* ptr) {
@@ -75,7 +79,8 @@ void TimestampUnwrapper::reset() {
     last_unwrapped_ = 0;
 }
 
-bool parse_avc_decoder_config(const std::uint8_t* data, std::size_t size, VideoConfig& out) {
+bool parse_avc_decoder_config(const std::uint8_t* data, std::size_t size, VideoConfig& out,
+                              const std::shared_ptr<PayloadPool>& pool) {
     if (data == nullptr || size < 12) {
         return false;
     }
@@ -135,12 +140,16 @@ bool parse_avc_decoder_config(const std::uint8_t* data, std::size_t size, VideoC
         return false;
     }
 
-    parsed.raw = make_payload(data, size);
+    parsed.raw = make_payload(data, size, pool);
+    if (!parsed.raw) {
+        return false;
+    }
     out = std::move(parsed);
     return true;
 }
 
-bool parse_aac_audio_config(const std::uint8_t* data, std::size_t size, AudioConfig& out) {
+bool parse_aac_audio_config(const std::uint8_t* data, std::size_t size, AudioConfig& out,
+                            const std::shared_ptr<PayloadPool>& pool) {
     if (data == nullptr || size < 4) {
         return false;
     }
@@ -190,10 +199,15 @@ bool parse_aac_audio_config(const std::uint8_t* data, std::size_t size, AudioCon
     parsed.sampling_frequency_index = freq_index;
     parsed.sample_rate = sample_rate;
     parsed.channels = channels;
-    parsed.raw = make_payload(data, size);
+    parsed.raw = make_payload(data, size, pool);
+    if (!parsed.raw) {
+        return false;
+    }
     out = std::move(parsed);
     return true;
 }
+
+MediaDemuxer::MediaDemuxer(std::shared_ptr<PayloadPool> pool) : pool_(std::move(pool)) {}
 
 DemuxStatus MediaDemuxer::demux_video(std::uint32_t ts32, std::uint64_t generation,
                                       const std::uint8_t* data, std::size_t size,
@@ -214,7 +228,7 @@ DemuxStatus MediaDemuxer::demux_video(std::uint32_t ts32, std::uint64_t generati
 
     if (avc_type == kAvcPacketSequenceHeader) {
         VideoConfig cfg;
-        if (!parse_avc_decoder_config(data, size, cfg)) {
+        if (!parse_avc_decoder_config(data, size, cfg, pool_)) {
             return DemuxStatus::kError;
         }
         const std::int64_t dts_ms = static_cast<std::int64_t>(ts32);
@@ -265,6 +279,11 @@ DemuxStatus MediaDemuxer::demux_video(std::uint32_t ts32, std::uint64_t generati
         return DemuxStatus::kError;
     }
 
+    PayloadPtr payload = make_payload(data, size, pool_);
+    if (!payload) {
+        return DemuxStatus::kError;
+    }
+
     const std::int64_t dts_ms = timestamp_unwrapper_.unwrap(ts32);
     MediaPacket pkt;
     pkt.track = Track::kVideo;
@@ -275,7 +294,7 @@ DemuxStatus MediaDemuxer::demux_video(std::uint32_t ts32, std::uint64_t generati
     pkt.dts_ms = dts_ms;
     pkt.cts_ms = cts_ms;
     pkt.pts_ms = dts_ms + static_cast<std::int64_t>(cts_ms);
-    pkt.payload = make_payload(data, size);
+    pkt.payload = std::move(payload);
     out = std::move(pkt);
     return DemuxStatus::kOk;
 }
@@ -294,7 +313,7 @@ DemuxStatus MediaDemuxer::demux_audio(std::uint32_t ts32, std::uint64_t generati
 
     if (aac_type == kAacPacketSequenceHeader) {
         AudioConfig cfg;
-        if (!parse_aac_audio_config(data, size, cfg)) {
+        if (!parse_aac_audio_config(data, size, cfg, pool_)) {
             return DemuxStatus::kError;
         }
         const std::int64_t dts_ms = static_cast<std::int64_t>(ts32);
@@ -318,6 +337,11 @@ DemuxStatus MediaDemuxer::demux_audio(std::uint32_t ts32, std::uint64_t generati
         return DemuxStatus::kError;
     }
 
+    PayloadPtr payload = make_payload(data, size, pool_);
+    if (!payload) {
+        return DemuxStatus::kError;
+    }
+
     const std::int64_t dts_ms = timestamp_unwrapper_.unwrap(ts32);
     MediaPacket pkt;
     pkt.track = Track::kAudio;
@@ -328,7 +352,7 @@ DemuxStatus MediaDemuxer::demux_audio(std::uint32_t ts32, std::uint64_t generati
     pkt.dts_ms = dts_ms;
     pkt.cts_ms = 0;
     pkt.pts_ms = dts_ms;
-    pkt.payload = make_payload(data, size);
+    pkt.payload = std::move(payload);
     out = std::move(pkt);
     return DemuxStatus::kOk;
 }
@@ -337,6 +361,10 @@ DemuxStatus MediaDemuxer::demux_metadata(std::uint32_t ts32, std::uint64_t gener
                                          const std::uint8_t* data, std::size_t size,
                                          MediaPacket& out) {
     if (data == nullptr || size == 0) {
+        return DemuxStatus::kError;
+    }
+    PayloadPtr payload = make_payload(data, size, pool_);
+    if (!payload) {
         return DemuxStatus::kError;
     }
     const std::int64_t dts_ms = static_cast<std::int64_t>(ts32);
@@ -349,7 +377,7 @@ DemuxStatus MediaDemuxer::demux_metadata(std::uint32_t ts32, std::uint64_t gener
     pkt.dts_ms = dts_ms;
     pkt.cts_ms = 0;
     pkt.pts_ms = dts_ms;
-    pkt.payload = make_payload(data, size);
+    pkt.payload = std::move(payload);
     out = std::move(pkt);
     return DemuxStatus::kOk;
 }

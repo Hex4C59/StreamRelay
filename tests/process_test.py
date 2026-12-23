@@ -351,6 +351,123 @@ class Process(unittest.TestCase):
             out, err = proc.communicate(timeout=4)
             self.assertEqual(proc.returncode, 0, err)
 
+    def test_m21_slow_reader_recovery_and_hard_disconnect(self):
+        def verify_chunked_flv_stream(raw_bytes):
+            sep = raw_bytes.index(b"\r\n\r\n")
+            headers = raw_bytes[:sep]
+            self.assertIn(b"HTTP/1.1 200 OK", headers)
+            body = raw_bytes[sep + 4:]
+            flv = bytearray()
+            pos = 0
+            while pos < len(body):
+                crlf = body.find(b"\r\n", pos)
+                if crlf < 0:
+                    break
+                chunk_len = int(body[pos:crlf], 16)
+                pos = crlf + 2
+                if chunk_len == 0:
+                    break
+                if pos + chunk_len + 2 > len(body):
+                    break
+                flv.extend(body[pos:pos + chunk_len])
+                self.assertEqual(body[pos + chunk_len:pos + chunk_len + 2], b"\r\n")
+                pos += chunk_len + 2
+            self.assertGreaterEqual(len(flv), 13)
+            self.assertEqual(flv[:9], b"FLV\x01\x05\x00\x00\x00\x09")
+            self.assertEqual(flv[9:13], b"\x00\x00\x00\x00")
+            tag_pos = 13
+            tag_count = 0
+            max_ts = 0
+            while tag_pos + 15 <= len(flv):
+                data_size = int.from_bytes(flv[tag_pos + 1:tag_pos + 4], "big")
+                if tag_pos + 11 + data_size + 4 > len(flv):
+                    break
+                ts_low = int.from_bytes(flv[tag_pos + 4:tag_pos + 7], "big")
+                ts_ext = flv[tag_pos + 7]
+                ts_ms = (ts_ext << 24) | ts_low
+                max_ts = max(max_ts, ts_ms)
+                prev_size = int.from_bytes(
+                    flv[tag_pos + 11 + data_size:tag_pos + 15 + data_size], "big")
+                self.assertEqual(prev_size, 11 + data_size)
+                tag_pos += 11 + data_size + 4
+                tag_count += 1
+            self.assertEqual(tag_pos, len(flv), "truncated FLV tag boundary detected")
+            return tag_count, max_ts
+
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--workers", "2", "--write-timeout-ms", "1200") as proc:
+            rtmp_addr, http_addr = ready(proc)
+            with socket.create_connection(rtmp_addr, 2) as pub:
+                reply = rtmp_publish(pub, "live", "recover")
+                self.assertIn(b"NetStream.Publish.Start", reply)
+                expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/recover gen=1")
+
+                pub.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
+                pub.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
+                pub.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(256), ts=40))
+                time.sleep(0.05)
+
+                healthy = http_get_raw(http_addr, "/live/recover.flv")
+                healthy.setblocking(False)
+                recoverable = http_get_raw(http_addr, "/live/recover.flv", rcvbuf=8192)
+                recoverable.setblocking(False)
+                dead_slow = http_get_raw(http_addr, "/live/recover.flv", rcvbuf=4096)
+                dead_slow.settimeout(2)
+
+                try:
+                    healthy_buf = bytearray()
+                    recover_buf = bytearray()
+
+                    def drain(sock, buf):
+                        while True:
+                            try:
+                                data = sock.recv(65536)
+                                if not data:
+                                    return False
+                                buf.extend(data)
+                            except BlockingIOError:
+                                return True
+
+                    # Phase 1: push burst while `recoverable` pauses reading to build backlog.
+                    for i in range(1, 35):
+                        pub.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(24576), ts=40 + i * 33))
+                        drain(healthy, healthy_buf)
+                        time.sleep(0.01)
+
+                    # Phase 2: `recoverable` resumes reading; publisher emits a new IDR + P-frames.
+                    drain(recoverable, recover_buf)
+                    pub.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(2048), ts=2000))
+                    for i in range(1, 20):
+                        pub.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(8192), ts=2000 + i * 33))
+                        drain(healthy, healthy_buf)
+                        drain(recoverable, recover_buf)
+                        time.sleep(0.01)
+
+                    # Drain remaining chunks briefly.
+                    for _ in range(30):
+                        drain(healthy, healthy_buf)
+                        drain(recoverable, recover_buf)
+                        time.sleep(0.02)
+
+                    h_tags, h_max_ts = verify_chunked_flv_stream(bytes(healthy_buf))
+                    r_tags, r_max_ts = verify_chunked_flv_stream(bytes(recover_buf))
+                    self.assertGreaterEqual(h_tags, 20)
+                    self.assertGreaterEqual(r_tags, 5)
+                    self.assertGreaterEqual(h_max_ts, 2000)
+                    self.assertGreaterEqual(r_max_ts, 2000)
+
+                    # `dead_slow` never reads and must be disconnected cleanly.
+                    expect_event(proc, b"CLOSE ")
+                finally:
+                    healthy.close()
+                    recoverable.close()
+                    dead_slow.close()
+
+            expect_event(proc, b"RTMP_PUBLISH_STOP key=__defaultVhost__/live/recover gen=1")
+            proc.terminate()
+            out, err = proc.communicate(timeout=4)
+            self.assertEqual(proc.returncode, 0, err)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,51 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <string>
 
 namespace streamrelay {
+namespace {
+
+class ConnectionWriterImpl final : public ConnectionWriter {
+public:
+    explicit ConnectionWriterImpl(Connection& conn) : conn_(conn) {}
+
+    std::size_t queued_bytes() const override { return conn_.total_queued_bytes(); }
+
+    void push_unit(SendUnit unit) override {
+        if (close_now_) {
+            return;
+        }
+        conn_.send_queue.push(std::move(unit));
+        dirty_ = true;
+    }
+
+    DropResult drop_pending_droppable() override {
+        return conn_.send_queue.drop_pending_droppable();
+    }
+
+    void close_after_flush() override {
+        conn_.eof = true;
+        dirty_ = true;
+    }
+
+    void close_now(std::string_view reason) override {
+        close_now_ = true;
+        close_reason_.assign(reason.data(), reason.size());
+    }
+
+    bool close_now_requested() const noexcept { return close_now_; }
+    const std::string& close_reason() const noexcept { return close_reason_; }
+    bool needs_schedule() const noexcept { return dirty_; }
+
+private:
+    Connection& conn_;
+    bool dirty_ = false;
+    bool close_now_ = false;
+    std::string close_reason_;
+};
+
+}  // namespace
 
 void WorkerDispatch::notify() {
     std::lock_guard lock(wake_mutex);
@@ -116,6 +159,22 @@ SessionContext Worker::make_context(ConnectionId id) {
         dispatch->notify();
         return true;
     };
+    ctx.post_task = [weak, id](AsyncTaskFn fn) {
+        auto dispatch = weak.lock();
+        if (!dispatch || !fn) {
+            return false;
+        }
+        WorkerTask task;
+        task.id = id;
+        task.fn = std::move(fn);
+        if (!dispatch->inbox.post_task(std::move(task))) {
+            dispatch->inbox.request_close(id);
+            dispatch->notify();
+            return false;
+        }
+        dispatch->notify();
+        return true;
+    };
     ctx.close = [weak, id]() {
         auto dispatch = weak.lock();
         if (!dispatch) {
@@ -161,6 +220,26 @@ void Worker::receive_clients() {
         }
         schedule(task.id, EPOLLOUT);
     }
+    for (auto& task : batch.tasks) {
+        if (shutdown_.requested()) {
+            continue;
+        }
+        auto* current = clients_.find(task.id);
+        if (!current) {
+            continue;
+        }
+        ConnectionWriterImpl writer(*current);
+        task.fn(writer);
+        if (writer.close_now_requested()) {
+            const std::string& reason = writer.close_reason();
+            std::fprintf(stderr, "CLOSE %s\n", reason.empty() ? "policy" : reason.c_str());
+            clients_.close(task.id);
+            continue;
+        }
+        if (writer.needs_schedule()) {
+            schedule(task.id, EPOLLOUT);
+        }
+    }
     for (auto id : batch.closing) {
         if (id) {
             clients_.close(id);
@@ -177,17 +256,37 @@ bool Worker::service(Connection& client, std::uint32_t flags) {
         }
         return send(fd, data, size, MSG_NOSIGNAL);
     };
+    auto send_iovecs = [this, fd](const iovec* iov, int iov_count) {
+        if (shutdown_.expired(Clock::now())) {
+            errno = ETIMEDOUT;
+            return static_cast<ssize_t>(-1);
+        }
+        msghdr msg{};
+        msg.msg_iov = const_cast<iovec*>(iov);
+        msg.msg_iovlen = static_cast<std::size_t>(iov_count);
+        return sendmsg(fd, &msg, MSG_NOSIGNAL);
+    };
     const bool exempt_idle = client.session && client.session->exempt_idle_timeout();
     std::size_t writes = kIoBudget;
     auto flush = [&] {
-        const auto before = client.output.size();
-        const bool success = client.flush(send_bytes, writes);
-        writes -= before - client.output.size();
-        client.deadlines.sent(Clock::now(), options_.write_timeout_ms,
-                              client.output.size() != 0, before != client.output.size());
+        const auto before = client.total_queued_bytes();
+        bool success = true;
+        if (client.output.size() > 0 && writes > 0 && !client.blocked) {
+            const auto out_before = client.output.size();
+            success = client.flush(send_bytes, writes);
+            writes -= (out_before - client.output.size());
+        }
+        if (success && !client.send_queue.empty() && writes > 0 && !client.blocked) {
+            std::size_t queue_sent = 0;
+            success = client.flush_send_queue(send_iovecs, writes, queue_sent);
+            writes -= queue_sent;
+        }
+        const auto after = client.total_queued_bytes();
+        const bool made_progress = after < before;
+        client.deadlines.sent(Clock::now(), options_.write_timeout_ms, after != 0, made_progress);
         if (exempt_idle) {
             client.deadlines.idle = Time::max();
-        } else if (before != client.output.size()) {
+        } else if (made_progress) {
             client.deadlines.touch(Clock::now(), options_.idle_timeout_ms);
         }
         return success;
@@ -253,13 +352,13 @@ bool Worker::service(Connection& client, std::uint32_t flags) {
             return false;
         }
     }
-    if (client.eof && !client.output.size()) {
+    if (client.eof && !client.has_pending_output()) {
         return false;
     }
     if (reads == 0) {
         client.pending |= EPOLLIN;
     }
-    if (client.output.size() && !client.blocked) {
+    if (client.has_pending_output() && !client.blocked) {
         client.pending |= EPOLLOUT;
     }
     return true;

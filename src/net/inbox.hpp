@@ -13,6 +13,7 @@
 namespace streamrelay {
 
 constexpr std::size_t kMaxOutboundTasks = 2048;
+constexpr std::size_t kMaxWorkerTasks = 4096;
 
 struct OutboundTask {
     ConnectionId id = 0;
@@ -20,11 +21,17 @@ struct OutboundTask {
     bool close_after = false;
 };
 
+struct WorkerTask {
+    ConnectionId id = 0;
+    AsyncTaskFn fn;
+};
+
 class Inbox {
 public:
     struct Batch {
         std::deque<Connection> incoming;
         std::deque<OutboundTask> outbound;
+        std::deque<WorkerTask> tasks;
         std::array<ConnectionId, kCapacity> closing{};
     };
 
@@ -43,6 +50,15 @@ public:
             return false;
         }
         batch_.outbound.emplace_back(std::move(task));
+        return true;
+    }
+
+    bool post_task(WorkerTask task) {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || batch_.tasks.size() >= kMaxWorkerTasks) {
+            return false;
+        }
+        batch_.tasks.emplace_back(std::move(task));
         return true;
     }
 
