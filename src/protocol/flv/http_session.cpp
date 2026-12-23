@@ -162,11 +162,13 @@ bool normalize_http_stream_key(std::string_view host, std::string_view target,
 HttpFlvSession::HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
                                std::chrono::milliseconds wait_timeout,
                                media::SlowReaderConfig slow_reader_config,
-                               std::shared_ptr<hls::HlsManager> hls)
+                               std::shared_ptr<hls::HlsManager> hls,
+                               EdgeRelayHooks relay_hooks)
     : hub_(std::move(hub)),
       wait_timeout_(wait_timeout),
       slow_reader_config_(slow_reader_config),
-      hls_(std::move(hls)) {}
+      hls_(std::move(hls)),
+      relay_hooks_(std::move(relay_hooks)) {}
 
 HttpFlvSession::~HttpFlvSession() {
     on_close();
@@ -183,10 +185,18 @@ void HttpFlvSession::unsubscribe_if_needed() {
     }
 }
 
+void HttpFlvSession::release_relay_if_needed() {
+    if (relay_acquired_.exchange(false, std::memory_order_acq_rel) && relay_hooks_.release_flv &&
+        !stream_key_.empty()) {
+        relay_hooks_.release_flv(stream_key_);
+    }
+}
+
 void HttpFlvSession::on_close() {
     closed_.store(true, std::memory_order_release);
     alive_->store(false, std::memory_order_release);
     unsubscribe_if_needed();
+    release_relay_if_needed();
 }
 
 SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
@@ -237,8 +247,25 @@ SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
         return SessionAction::kClose;
     }
 
+    if (relay_hooks_.touch_hls && !relay_hooks_.touch_hls(key)) {
+        sink.send(build_http_simple_response(503, "Service Unavailable", "relay concurrency limit\n"));
+        return SessionAction::kClose;
+    }
+
     const auto playlist = hls_->get_playlist(key, segment_prefix);
     if (!playlist.has_value()) {
+        if (relay_hooks_.is_pulling && relay_hooks_.is_pulling(key)) {
+            const std::string body = "playlist warming up\n";
+            std::string resp = "HTTP/1.1 503 Service Unavailable\r\n";
+            resp.append("Content-Type: text/plain\r\n");
+            resp.append("Content-Length: " + std::to_string(body.size()) + "\r\n");
+            resp.append("Retry-After: 1\r\n");
+            resp.append("Access-Control-Allow-Origin: *\r\n");
+            resp.append("Connection: close\r\n\r\n");
+            resp.append(body);
+            sink.send(resp);
+            return SessionAction::kClose;
+        }
         sink.send(build_http_simple_response(404, "Not Found", "playlist not ready\n"));
         return SessionAction::kClose;
     }
@@ -300,6 +327,10 @@ SessionAction HttpFlvSession::handle_hls_segment(const HttpRequest& req,
     if (!hls_) {
         sink.send(build_http_simple_response(404, "Not Found", "hls not enabled\n"));
         return SessionAction::kClose;
+    }
+
+    if (relay_hooks_.touch_hls) {
+        (void)relay_hooks_.touch_hls(key);
     }
 
     auto seg = hls_->get_segment(key, seq);
@@ -384,6 +415,14 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
         return SessionAction::kClose;
     }
     stream_key_ = key;
+
+    if (relay_hooks_.acquire_flv) {
+        if (!relay_hooks_.acquire_flv(stream_key_)) {
+            sink.send(build_http_simple_response(503, "Service Unavailable", "relay concurrency limit\n"));
+            return SessionAction::kClose;
+        }
+        relay_acquired_.store(true, std::memory_order_release);
+    }
 
     auto alive = alive_;
     auto streaming = streaming_;
@@ -485,6 +524,7 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
                                                std::move(on_timeout), wait_timeout_);
         if (res.status == media::AsyncSubscribeStatus::kNotFound ||
             res.status == media::AsyncSubscribeStatus::kStreamEnded) {
+            release_relay_if_needed();
             sink.send(build_http_simple_response(404, "Not Found", "stream not found\n"));
             return SessionAction::kClose;
         }
@@ -551,6 +591,7 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
                                            std::move(on_end), std::move(on_timeout), wait_timeout_);
     if (res.status == media::AsyncSubscribeStatus::kNotFound ||
         res.status == media::AsyncSubscribeStatus::kStreamEnded) {
+        release_relay_if_needed();
         sink.send(build_http_simple_response(404, "Not Found", "stream not found\n"));
         return SessionAction::kClose;
     }
@@ -566,9 +607,12 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
 SessionFactory make_http_flv_session_factory(std::shared_ptr<media::StreamHub> hub,
                                              std::chrono::milliseconds wait_timeout,
                                              media::SlowReaderConfig slow_reader_config,
-                                             std::shared_ptr<hls::HlsManager> hls) {
-    return [hub = std::move(hub), wait_timeout, slow_reader_config, hls = std::move(hls)] {
-        return std::make_unique<HttpFlvSession>(hub, wait_timeout, slow_reader_config, hls);
+                                             std::shared_ptr<hls::HlsManager> hls,
+                                             EdgeRelayHooks relay_hooks) {
+    return [hub = std::move(hub), wait_timeout, slow_reader_config, hls = std::move(hls),
+            relay_hooks = std::move(relay_hooks)] {
+        return std::make_unique<HttpFlvSession>(hub, wait_timeout, slow_reader_config, hls,
+                                                relay_hooks);
     };
 }
 

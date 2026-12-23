@@ -585,6 +585,141 @@ class Process(unittest.TestCase):
             out, err = proc.communicate(timeout=4)
             self.assertEqual(proc.returncode, 0, err)
 
+    def test_m31_origin_edge_relay_and_grace(self):
+        def ready_edge(process):
+            with selectors.DefaultSelector() as events:
+                events.register(process.stdout, selectors.EVENT_READ)
+                if not events.select(timeout=5):
+                    raise TimeoutError("no edge startup result")
+            line = process.stdout.readline()
+            pattern = (b"READY http://" + HOST.replace(".", r"\.").encode() + rb":(\d+)\n")
+            match = re.fullmatch(pattern, line)
+            if not match or int(match[1]) == 0:
+                raise AssertionError(f"unexpected edge startup line {line!r}")
+            return (HOST, int(match[1]))
+
+        def http_get_complete(addr, path):
+            with socket.create_connection(addr, 2) as sock:
+                req = f"GET {path} HTTP/1.1\r\nHost: {addr[0]}:{addr[1]}\r\nConnection: close\r\n\r\n"
+                sock.sendall(req.encode("ascii"))
+                sock.settimeout(3)
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            sep = buf.index(b"\r\n\r\n")
+            return bytes(buf[:sep]), bytes(buf[sep + 4:])
+
+        # AC-09: Fail-fast CLI validation for Edge mode.
+        bad_missing_origin = subprocess.run(
+            [SERVER, "--role", "edge", "--http-port", "0"],
+            capture_output=True, timeout=5, check=False)
+        self.assertNotEqual(bad_missing_origin.returncode, 0)
+        self.assertIn(b"START_FAILED", bad_missing_origin.stderr)
+
+        bad_conflict = subprocess.run(
+            [SERVER, "--rtmp", "--role", "edge", "--origin", "127.0.0.1:8080"],
+            capture_output=True, timeout=5, check=False)
+        self.assertNotEqual(bad_conflict.returncode, 0)
+        self.assertIn(b"START_FAILED", bad_conflict.stderr)
+
+        # AC-10: Origin + Edge dual-process concurrent FLV + HLS relay, grace re-entry & expiry.
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0", "--workers", "2") as origin:
+            origin_rtmp, origin_http = ready(origin)
+            origin_spec = f"{origin_http[0]}:{origin_http[1]}"
+
+            with child(SERVER, "--role", "edge", "--origin", origin_spec,
+                       "--http-port", "0", "--origin-grace-ms", "400", "--workers", "2") as edge:
+                edge_http = ready_edge(edge)
+
+                # 1) FLV concurrent subscribers + grace re-entry + grace expiry on /live/edge_demo
+                with socket.create_connection(origin_rtmp, 2) as pub:
+                    self.assertIn(b"NetStream.Publish.Start", rtmp_publish(pub, "live", "edge_demo"))
+                    expect_event(origin, b"RTMP_PUBLISH_START key=__defaultVhost__/live/edge_demo gen=1")
+
+                    pub.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
+                    pub.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
+                    pub.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=0))
+                    time.sleep(0.05)
+
+                    v1 = http_get_raw(edge_http, "/live/edge_demo.flv")
+                    v2 = http_get_raw(edge_http, "/live/edge_demo.flv")
+                    v1.settimeout(3)
+                    v2.settimeout(3)
+                    try:
+                        pub.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(256), ts=100))
+                        d1 = v1.recv(65536)
+                        d2 = v2.recv(65536)
+                        self.assertIn(b"HTTP/1.1 200 OK\r\n", d1)
+                        self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", d1)
+                        self.assertIn(b"HTTP/1.1 200 OK\r\n", d2)
+                        self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", d2)
+                    finally:
+                        v1.close()
+                        v2.close()
+
+                    # Re-enter within 400ms grace period -> reuses upstream cleanly.
+                    time.sleep(0.15)
+                    v3 = http_get_raw(edge_http, "/live/edge_demo.flv")
+                    v3.settimeout(3)
+                    try:
+                        pub.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=500))
+                        d3 = v3.recv(65536)
+                        self.assertIn(b"HTTP/1.1 200 OK\r\n", d3)
+                        self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", d3)
+                    finally:
+                        v3.close()
+
+                    # After grace period expires (> 400ms), Edge closes upstream pull to Origin.
+                    expect_event(edge, b"EDGE_RELAY_START key=__defaultVhost__/live/edge_demo gen=1")
+                    expect_event(edge, b"EDGE_RELAY_STOP key=__defaultVhost__/live/edge_demo gen=1 reason=grace_expired")
+
+                # 2) HLS on-demand pull through Edge on /live/edge_hls
+                with socket.create_connection(origin_rtmp, 2) as pub_hls:
+                    self.assertIn(b"NetStream.Publish.Start", rtmp_publish(pub_hls, "live", "edge_hls"))
+                    expect_event(origin, b"RTMP_PUBLISH_START key=__defaultVhost__/live/edge_hls gen=2")
+
+                    pub_hls.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
+                    pub_hls.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
+                    pub_hls.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=0))
+                    time.sleep(0.05)
+
+                    # First HLS request triggers on-demand pull on Edge (503 warming up or 200).
+                    hdr0, _ = http_get_complete(edge_http, "/live/edge_hls.m3u8")
+                    self.assertTrue(b"503 Service Unavailable" in hdr0 or b"200 OK" in hdr0)
+                    time.sleep(0.1)
+
+                    pub_hls.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(256), ts=1000))
+                    pub_hls.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=2000))
+                    pub_hls.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(256), ts=3000))
+                    pub_hls.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=4000))
+
+                    m3u8 = b""
+                    for _ in range(20):
+                        time.sleep(0.05)
+                        hdr, body = http_get_complete(edge_http, "/live/edge_hls.m3u8")
+                        if b"200 OK" in hdr and b"edge_hls/1.ts" in body:
+                            m3u8 = body
+                            break
+                    self.assertIn(b"edge_hls/1.ts", m3u8)
+
+                    ts_hdr, ts_body = http_get_complete(edge_http, "/live/edge_hls/1.ts")
+                    self.assertIn(b"HTTP/1.1 200 OK", ts_hdr)
+                    self.assertIn(b"video/mp2t", ts_hdr)
+                    self.assertGreater(len(ts_body), 0)
+                    self.assertEqual(len(ts_body) % 188, 0)
+                    self.assertEqual(ts_body[0], 0x47)
+
+                edge.terminate()
+                _, edge_err = edge.communicate(timeout=4)
+                self.assertEqual(edge.returncode, 0, edge_err)
+
+            origin.terminate()
+            _, origin_err = origin.communicate(timeout=4)
+            self.assertEqual(origin.returncode, 0, origin_err)
+
 
 if __name__ == "__main__":
     unittest.main()

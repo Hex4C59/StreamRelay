@@ -60,14 +60,22 @@ target_link_libraries(streamrelay_hls PUBLIC streamrelay_media Threads::Threads)
 configure_target(streamrelay_hls)
 
 add_library(streamrelay_flv STATIC
+    src/protocol/flv/demuxer.cpp
     src/protocol/flv/http_session.cpp
     src/protocol/flv/muxer.cpp)
 target_include_directories(streamrelay_flv PUBLIC src)
 target_link_libraries(streamrelay_flv PUBLIC streamrelay_hls streamrelay_media streamrelay_rtmp streamrelay_network)
 configure_target(streamrelay_flv)
 
+add_library(streamrelay_cluster STATIC
+    src/cluster/edge_relay.cpp
+    src/cluster/http_flv_upstream.cpp)
+target_include_directories(streamrelay_cluster PUBLIC src)
+target_link_libraries(streamrelay_cluster PUBLIC streamrelay_flv streamrelay_hls streamrelay_media Threads::Threads)
+configure_target(streamrelay_cluster)
+
 add_executable(streamrelay src/main.cpp)
-target_link_libraries(streamrelay PRIVATE streamrelay_flv streamrelay_hls streamrelay_rtmp streamrelay_media)
+target_link_libraries(streamrelay PRIVATE streamrelay_cluster streamrelay_flv streamrelay_hls streamrelay_rtmp streamrelay_media)
 configure_target(streamrelay)
 
 include(CTest)
@@ -103,6 +111,11 @@ if(BUILD_TESTING)
     target_link_libraries(hls_tests PRIVATE streamrelay_flv streamrelay_hls streamrelay_media GTest::gtest_main)
     configure_target(hls_tests)
     gtest_discover_tests(hls_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(edge_relay_tests tests/edge_relay_test.cpp)
+    target_link_libraries(edge_relay_tests PRIVATE streamrelay_cluster streamrelay_flv streamrelay_hls streamrelay_media GTest::gtest_main)
+    configure_target(edge_relay_tests)
+    gtest_discover_tests(edge_relay_tests PROPERTIES TIMEOUT 15)
 
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle

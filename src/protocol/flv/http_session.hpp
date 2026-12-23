@@ -42,12 +42,20 @@ private:
 bool normalize_http_stream_key(std::string_view host, std::string_view target,
                                std::string& out_key);
 
+struct EdgeRelayHooks {
+    std::function<bool(const std::string& stream_key)> acquire_flv;
+    std::function<void(const std::string& stream_key)> release_flv;
+    std::function<bool(const std::string& stream_key)> touch_hls;
+    std::function<bool(const std::string& stream_key)> is_pulling;
+};
+
 class HttpFlvSession final : public Session {
 public:
     explicit HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
                             std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
                             media::SlowReaderConfig slow_reader_config = {},
-                            std::shared_ptr<hls::HlsManager> hls = nullptr);
+                            std::shared_ptr<hls::HlsManager> hls = nullptr,
+                            EdgeRelayHooks relay_hooks = {});
     ~HttpFlvSession() override;
 
     void on_open(const SessionContext& ctx) override;
@@ -57,6 +65,7 @@ public:
 
 private:
     void unsubscribe_if_needed();
+    void release_relay_if_needed();
     SessionAction handle_hls_playlist(const HttpRequest& req, std::string_view path_only,
                                       ConnectionSink& sink);
     SessionAction handle_hls_segment(const HttpRequest& req, std::string_view path_only,
@@ -66,12 +75,14 @@ private:
     std::chrono::milliseconds wait_timeout_;
     media::SlowReaderConfig slow_reader_config_;
     std::shared_ptr<hls::HlsManager> hls_;
+    EdgeRelayHooks relay_hooks_;
     SessionContext ctx_;
     HttpRequestParser parser_;
 
     std::atomic<bool> closed_{false};
     std::shared_ptr<std::atomic<bool>> streaming_ = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool> subscribed_{false};
+    std::atomic<bool> relay_acquired_{false};
     bool header_received_ = false;
     std::string stream_key_;
     std::uint64_t subscriber_id_ = 0;
@@ -82,6 +93,7 @@ SessionFactory make_http_flv_session_factory(
     std::shared_ptr<media::StreamHub> hub,
     std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
     media::SlowReaderConfig slow_reader_config = {},
-    std::shared_ptr<hls::HlsManager> hls = nullptr);
+    std::shared_ptr<hls::HlsManager> hls = nullptr,
+    EdgeRelayHooks relay_hooks = {});
 
 }  // namespace streamrelay::flv

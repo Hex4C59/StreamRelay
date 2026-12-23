@@ -12,6 +12,7 @@ namespace streamrelay {
 struct Options {
     std::uint16_t port = 0;
     std::uint16_t http_port = 8080;
+    bool enable_primary = true;
     bool enable_http = false;
     int workers = 2;
     int idle_timeout_ms = 30000;

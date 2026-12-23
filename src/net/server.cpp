@@ -63,7 +63,10 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
     Fd signals(checked(signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK), "signalfd"));
 
     std::uint16_t rtmp_port = 0;
-    Fd listener = bind_loopback(options.port, rtmp_port, "socket");
+    Fd listener;
+    if (options.enable_primary) {
+        listener = bind_loopback(options.port, rtmp_port, "socket");
+    }
 
     std::uint16_t http_port = 0;
     Fd http_listener;
@@ -72,7 +75,9 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
     }
 
     Fd poller(checked(epoll_create1(EPOLL_CLOEXEC), "epoll_create1"));
-    watch(poller.get(), EPOLL_CTL_ADD, listener.get(), EPOLLIN, 1);
+    if (options.enable_primary) {
+        watch(poller.get(), EPOLL_CTL_ADD, listener.get(), EPOLLIN, 1);
+    }
     watch(poller.get(), EPOLL_CTL_ADD, signals.get(), EPOLLIN, 2);
     if (options.enable_http) {
         watch(poller.get(), EPOLL_CTL_ADD, http_listener.get(), EPOLLIN, 3);
@@ -95,9 +100,11 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
 
     constexpr const char* kLoopbackHost = "127.0.0.1";
     constexpr const char* kSchemeSep = "://";
-    if (options.enable_http) {
+    if (options.enable_primary && options.enable_http) {
         std::printf("READY %s%s%s:%d %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep,
                     kLoopbackHost, rtmp_port, "http", kSchemeSep, kLoopbackHost, http_port);
+    } else if (options.enable_http) {
+        std::printf("READY %s%s%s:%d\n", "http", kSchemeSep, kLoopbackHost, http_port);
     } else {
         std::printf("READY %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep, kLoopbackHost,
                     rtmp_port);
@@ -150,7 +157,7 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
                 std::fputs("DRAINING\n", stderr);
                 return;
             }
-            if (tag == 1) {
+            if (tag == 1 && options.enable_primary) {
                 if (accept_from(listener, 0)) {
                     has_more = true;
                 }
@@ -161,7 +168,7 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
             }
         }
         if (n == 0 && more) {
-            if (accept_from(listener, 0)) {
+            if (options.enable_primary && accept_from(listener, 0)) {
                 has_more = true;
             }
             if (options.enable_http && accept_from(http_listener, 1)) {
