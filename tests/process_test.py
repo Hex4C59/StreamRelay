@@ -468,6 +468,123 @@ class Process(unittest.TestCase):
             out, err = proc.communicate(timeout=4)
             self.assertEqual(proc.returncode, 0, err)
 
+    def test_m22_dual_flv_hls_and_republish(self):
+        def http_get_complete(addr, path):
+            with socket.create_connection(addr, 2) as sock:
+                req = f"GET {path} HTTP/1.1\r\nHost: {addr[0]}:{addr[1]}\r\nConnection: close\r\n\r\n"
+                sock.sendall(req.encode("ascii"))
+                sock.settimeout(3)
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            sep = buf.index(b"\r\n\r\n")
+            return bytes(buf[:sep]), bytes(buf[sep + 4:])
+
+        def mpeg2_crc32(data):
+            crc = 0xFFFFFFFF
+            for b in data:
+                crc ^= b << 24
+                for _ in range(8):
+                    if crc & 0x80000000:
+                        crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+                    else:
+                        crc = (crc << 1) & 0xFFFFFFFF
+            return crc
+
+        def verify_ts_segment(ts_bytes):
+            self.assertGreater(len(ts_bytes), 0)
+            self.assertEqual(len(ts_bytes) % 188, 0)
+            pat_ok = False
+            pmt_ok = False
+            for off in range(0, len(ts_bytes), 188):
+                pkt = ts_bytes[off:off + 188]
+                self.assertEqual(pkt[0], 0x47)
+                pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+                pusi = (pkt[1] & 0x40) != 0
+                if pusi and pid in (0x0000, 0x1000):
+                    pointer = pkt[4]
+                    sec_start = 5 + pointer
+                    sec_len = ((pkt[sec_start + 1] & 0x0F) << 8) | pkt[sec_start + 2]
+                    sec = pkt[sec_start:sec_start + 3 + sec_len]
+                    self.assertEqual(mpeg2_crc32(sec), 0)
+                    if pid == 0x0000:
+                        pat_ok = True
+                    else:
+                        pmt_ok = True
+            self.assertTrue(pat_ok and pmt_ok)
+
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0", "--workers", "2") as proc:
+            rtmp_addr, http_addr = ready(proc)
+
+            # Generation 1: publish 2 GOPs (0ms -> 2000ms -> 4000ms) while FLV viewer is connected.
+            with socket.create_connection(rtmp_addr, 2) as pub1:
+                self.assertIn(b"NetStream.Publish.Start", rtmp_publish(pub1, "live", "dual"))
+                expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/dual gen=1")
+
+                pub1.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
+                pub1.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
+                pub1.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=0))
+                time.sleep(0.05)
+
+                flv1 = http_get_raw(http_addr, "/live/dual.flv")
+                flv1.settimeout(2)
+                try:
+                    pub1.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(512), ts=1000))
+                    pub1.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=2000))
+                    pub1.sendall(rtmp_chunk(6, 9, 1, make_avc_pframe(512), ts=3000))
+                    pub1.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=4000))
+                    time.sleep(0.08)
+
+                    flv_data = flv1.recv(65536)
+                    self.assertIn(b"HTTP/1.1 200 OK\r\n", flv_data)
+                    self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", flv_data)
+
+                    hdr, m3u8 = http_get_complete(http_addr, "/live/dual.m3u8")
+                    self.assertIn(b"HTTP/1.1 200 OK", hdr)
+                    self.assertIn(b"application/vnd.apple.mpegurl", hdr)
+                    self.assertIn(b"dual/1.ts", m3u8)
+
+                    ts_hdr, ts_body = http_get_complete(http_addr, "/live/dual/1.ts")
+                    self.assertIn(b"HTTP/1.1 200 OK", ts_hdr)
+                    self.assertIn(b"video/mp2t", ts_hdr)
+                    verify_ts_segment(ts_body)
+                finally:
+                    flv1.close()
+
+            expect_event(proc, b"RTMP_PUBLISH_STOP key=__defaultVhost__/live/dual gen=1")
+
+            # Generation 2: republish same stream key and verify both FLV reconnect and HLS discontinuity.
+            with socket.create_connection(rtmp_addr, 2) as pub2:
+                self.assertIn(b"NetStream.Publish.Start", rtmp_publish(pub2, "live", "dual"))
+                expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/dual gen=2")
+
+                pub2.sendall(rtmp_chunk(6, 9, 1, make_avc_seq_header(), ts=0))
+                pub2.sendall(rtmp_chunk(4, 8, 1, make_aac_seq_header(), ts=0))
+                pub2.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=0))
+                pub2.sendall(rtmp_chunk(6, 9, 1, make_avc_idr(512), ts=2000))
+                time.sleep(0.08)
+
+                flv2 = http_get_raw(http_addr, "/live/dual.flv")
+                flv2.settimeout(2)
+                try:
+                    flv2_data = flv2.recv(65536)
+                    self.assertIn(b"HTTP/1.1 200 OK\r\n", flv2_data)
+                    self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", flv2_data)
+                finally:
+                    flv2.close()
+
+                hdr2, m3u8_2 = http_get_complete(http_addr, "/live/dual/index.m3u8")
+                self.assertIn(b"HTTP/1.1 200 OK", hdr2)
+                self.assertIn(b"#EXT-X-DISCONTINUITY", m3u8_2)
+
+            expect_event(proc, b"RTMP_PUBLISH_STOP key=__defaultVhost__/live/dual gen=2")
+            proc.terminate()
+            out, err = proc.communicate(timeout=4)
+            self.assertEqual(proc.returncode, 0, err)
+
 
 if __name__ == "__main__":
     unittest.main()

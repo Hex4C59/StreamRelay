@@ -3,6 +3,7 @@
 #include "media/slow_reader.hpp"
 #include "media/stream_hub.hpp"
 #include "net/session.hpp"
+#include "protocol/hls/hls_manager.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -45,7 +46,8 @@ class HttpFlvSession final : public Session {
 public:
     explicit HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
                             std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
-                            media::SlowReaderConfig slow_reader_config = {});
+                            media::SlowReaderConfig slow_reader_config = {},
+                            std::shared_ptr<hls::HlsManager> hls = nullptr);
     ~HttpFlvSession() override;
 
     void on_open(const SessionContext& ctx) override;
@@ -55,10 +57,15 @@ public:
 
 private:
     void unsubscribe_if_needed();
+    SessionAction handle_hls_playlist(const HttpRequest& req, std::string_view path_only,
+                                      ConnectionSink& sink);
+    SessionAction handle_hls_segment(const HttpRequest& req, std::string_view path_only,
+                                     ConnectionSink& sink);
 
     std::shared_ptr<media::StreamHub> hub_;
     std::chrono::milliseconds wait_timeout_;
     media::SlowReaderConfig slow_reader_config_;
+    std::shared_ptr<hls::HlsManager> hls_;
     SessionContext ctx_;
     HttpRequestParser parser_;
 
@@ -74,6 +81,7 @@ private:
 SessionFactory make_http_flv_session_factory(
     std::shared_ptr<media::StreamHub> hub,
     std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
-    media::SlowReaderConfig slow_reader_config = {});
+    media::SlowReaderConfig slow_reader_config = {},
+    std::shared_ptr<hls::HlsManager> hls = nullptr);
 
 }  // namespace streamrelay::flv

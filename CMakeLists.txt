@@ -51,15 +51,23 @@ target_include_directories(streamrelay_media PUBLIC src)
 target_link_libraries(streamrelay_media PUBLIC Threads::Threads)
 configure_target(streamrelay_media)
 
+add_library(streamrelay_hls STATIC
+    src/protocol/hls/bitstream.cpp
+    src/protocol/hls/hls_manager.cpp
+    src/protocol/hls/ts_muxer.cpp)
+target_include_directories(streamrelay_hls PUBLIC src)
+target_link_libraries(streamrelay_hls PUBLIC streamrelay_media Threads::Threads)
+configure_target(streamrelay_hls)
+
 add_library(streamrelay_flv STATIC
     src/protocol/flv/http_session.cpp
     src/protocol/flv/muxer.cpp)
 target_include_directories(streamrelay_flv PUBLIC src)
-target_link_libraries(streamrelay_flv PUBLIC streamrelay_media streamrelay_rtmp streamrelay_network)
+target_link_libraries(streamrelay_flv PUBLIC streamrelay_hls streamrelay_media streamrelay_rtmp streamrelay_network)
 configure_target(streamrelay_flv)
 
 add_executable(streamrelay src/main.cpp)
-target_link_libraries(streamrelay PRIVATE streamrelay_flv streamrelay_rtmp streamrelay_media)
+target_link_libraries(streamrelay PRIVATE streamrelay_flv streamrelay_hls streamrelay_rtmp streamrelay_media)
 configure_target(streamrelay)
 
 include(CTest)
@@ -90,6 +98,11 @@ if(BUILD_TESTING)
     target_link_libraries(pool_slow_reader_tests PRIVATE streamrelay_flv streamrelay_media streamrelay_network GTest::gtest_main)
     configure_target(pool_slow_reader_tests)
     gtest_discover_tests(pool_slow_reader_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(hls_tests tests/hls_test.cpp)
+    target_link_libraries(hls_tests PRIVATE streamrelay_flv streamrelay_hls streamrelay_media GTest::gtest_main)
+    configure_target(hls_tests)
+    gtest_discover_tests(hls_tests PROPERTIES TIMEOUT 15)
 
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle

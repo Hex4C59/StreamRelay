@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <string>
 #include <utility>
 
@@ -28,6 +29,23 @@ std::string_view trim_ws(std::string_view s) {
         s.remove_suffix(1);
     }
     return s;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+std::string build_http_binary_headers(std::string_view content_type, std::size_t content_length,
+                                      std::string_view cache_control) {
+    std::string resp = "HTTP/1.1 200 OK\r\n";
+    resp.append("Content-Type: ");
+    resp.append(content_type.data(), content_type.size());
+    resp.append("\r\nContent-Length: " + std::to_string(content_length) + "\r\n");
+    resp.append("Cache-Control: ");
+    resp.append(cache_control.data(), cache_control.size());
+    resp.append("\r\nAccess-Control-Allow-Origin: *\r\n");
+    resp.append("Connection: close\r\n\r\n");
+    return resp;
 }
 
 }  // namespace
@@ -143,10 +161,12 @@ bool normalize_http_stream_key(std::string_view host, std::string_view target,
 
 HttpFlvSession::HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
                                std::chrono::milliseconds wait_timeout,
-                               media::SlowReaderConfig slow_reader_config)
+                               media::SlowReaderConfig slow_reader_config,
+                               std::shared_ptr<hls::HlsManager> hls)
     : hub_(std::move(hub)),
       wait_timeout_(wait_timeout),
-      slow_reader_config_(slow_reader_config) {}
+      slow_reader_config_(slow_reader_config),
+      hls_(std::move(hls)) {}
 
 HttpFlvSession::~HttpFlvSession() {
     on_close();
@@ -167,6 +187,154 @@ void HttpFlvSession::on_close() {
     closed_.store(true, std::memory_order_release);
     alive_->store(false, std::memory_order_release);
     unsubscribe_if_needed();
+}
+
+SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
+                                                  std::string_view path_only,
+                                                  ConnectionSink& sink) {
+    if (path_only.empty() || path_only.front() != '/' || path_only.find("..") != std::string_view::npos) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls path\n"));
+        return SessionAction::kClose;
+    }
+
+    std::string_view trimmed = path_only;
+    while (!trimmed.empty() && trimmed.front() == '/') {
+        trimmed.remove_prefix(1);
+    }
+
+    std::string stream_target;
+    std::string segment_prefix;
+    if (ends_with(trimmed, "/index.m3u8")) {
+        const std::string_view base = trimmed.substr(0, trimmed.size() - std::string_view("/index.m3u8").size());
+        stream_target.push_back('/');
+        stream_target.append(base.data(), base.size());
+        segment_prefix.clear();
+    } else if (ends_with(trimmed, ".m3u8")) {
+        const std::string_view base = trimmed.substr(0, trimmed.size() - std::string_view(".m3u8").size());
+        const std::size_t slash = base.find('/');
+        if (slash == std::string_view::npos || slash == 0 || slash + 1 >= base.size() ||
+            base.find('/', slash + 1) != std::string_view::npos) {
+            sink.send(build_http_simple_response(400, "Bad Request", "invalid hls playlist path\n"));
+            return SessionAction::kClose;
+        }
+        stream_target.push_back('/');
+        stream_target.append(base.data(), base.size());
+        segment_prefix.assign(base.data() + slash + 1, base.size() - slash - 1);
+        segment_prefix.push_back('/');
+    } else {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls playlist path\n"));
+        return SessionAction::kClose;
+    }
+
+    std::string key;
+    if (!normalize_http_stream_key(req.host, stream_target, key)) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid stream path\n"));
+        return SessionAction::kClose;
+    }
+
+    if (!hls_) {
+        sink.send(build_http_simple_response(404, "Not Found", "hls not enabled\n"));
+        return SessionAction::kClose;
+    }
+
+    const auto playlist = hls_->get_playlist(key, segment_prefix);
+    if (!playlist.has_value()) {
+        sink.send(build_http_simple_response(404, "Not Found", "playlist not ready\n"));
+        return SessionAction::kClose;
+    }
+
+    std::string resp = build_http_binary_headers("application/vnd.apple.mpegurl", playlist->size(),
+                                                 "no-cache");
+    resp.append(*playlist);
+    sink.send(resp);
+    return SessionAction::kClose;
+}
+
+SessionAction HttpFlvSession::handle_hls_segment(const HttpRequest& req,
+                                                 std::string_view path_only,
+                                                 ConnectionSink& sink) {
+    if (path_only.empty() || path_only.front() != '/' || path_only.find("..") != std::string_view::npos) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls segment path\n"));
+        return SessionAction::kClose;
+    }
+
+    std::string_view trimmed = path_only;
+    while (!trimmed.empty() && trimmed.front() == '/') {
+        trimmed.remove_prefix(1);
+    }
+
+    const std::size_t slash1 = trimmed.find('/');
+    if (slash1 == std::string_view::npos || slash1 == 0) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls segment path\n"));
+        return SessionAction::kClose;
+    }
+    const std::size_t slash2 = trimmed.find('/', slash1 + 1);
+    if (slash2 == std::string_view::npos || slash2 <= slash1 + 1 || slash2 + 1 >= trimmed.size() ||
+        trimmed.find('/', slash2 + 1) != std::string_view::npos) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls segment path\n"));
+        return SessionAction::kClose;
+    }
+
+    const std::string_view seg_file = trimmed.substr(slash2 + 1);
+    if (!ends_with(seg_file, ".ts") || seg_file.size() <= 3) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls segment name\n"));
+        return SessionAction::kClose;
+    }
+    const std::string_view seq_str = seg_file.substr(0, seg_file.size() - 3);
+    std::uint64_t seq = 0;
+    const auto parsed = std::from_chars(seq_str.data(), seq_str.data() + seq_str.size(), seq);
+    if (parsed.ec != std::errc{} || parsed.ptr != seq_str.data() + seq_str.size()) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid hls sequence\n"));
+        return SessionAction::kClose;
+    }
+
+    std::string stream_target = "/";
+    stream_target.append(trimmed.data(), slash2);
+
+    std::string key;
+    if (!normalize_http_stream_key(req.host, stream_target, key)) {
+        sink.send(build_http_simple_response(400, "Bad Request", "invalid stream path\n"));
+        return SessionAction::kClose;
+    }
+
+    if (!hls_) {
+        sink.send(build_http_simple_response(404, "Not Found", "hls not enabled\n"));
+        return SessionAction::kClose;
+    }
+
+    auto seg = hls_->get_segment(key, seq);
+    if (!seg) {
+        sink.send(build_http_simple_response(404, "Not Found", "segment not found\n"));
+        return SessionAction::kClose;
+    }
+
+    std::string hdr = build_http_binary_headers("video/mp2t", seg->size(), "public, max-age=10");
+    if (ctx_.post_task) {
+        auto alive = alive_;
+        const bool ok = ctx_.post_task([alive, hdr = std::move(hdr), seg = std::move(seg)](
+                                           ConnectionWriter& writer) mutable {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            writer.push_unit(encode_raw_bytes_unit(std::move(hdr), /*droppable=*/false));
+            SendUnit body;
+            body.owner = seg;
+            body.payload_data = reinterpret_cast<const char*>(seg->data());
+            body.payload_size = seg->size();
+            body.droppable = false;
+            writer.push_unit(std::move(body));
+            writer.close_after_flush();
+        });
+        if (!ok) {
+            return SessionAction::kClose;
+        }
+        return SessionAction::kContinue;
+    }
+
+    // Synchronous fallback for unit tests using only ConnectionSink.
+    sink.send(hdr);
+    sink.send(std::string_view(reinterpret_cast<const char*>(seg->data()), seg->size()));
+    return SessionAction::kClose;
 }
 
 SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sink) {
@@ -197,6 +365,17 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
     if (req.method != "GET") {
         sink.send(build_http_simple_response(405, "Method Not Allowed", "only GET supported\n"));
         return SessionAction::kClose;
+    }
+
+    const std::size_t qpos = req.target.find('?');
+    const std::string_view path_only =
+        qpos == std::string::npos ? std::string_view(req.target)
+                                  : std::string_view(req.target.data(), qpos);
+    if (ends_with(path_only, ".m3u8")) {
+        return handle_hls_playlist(req, path_only, sink);
+    }
+    if (ends_with(path_only, ".ts")) {
+        return handle_hls_segment(req, path_only, sink);
     }
 
     std::string key;
@@ -234,7 +413,6 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
             if (!alive->load(std::memory_order_acquire)) {
                 return;
             }
-            // Capture MediaPacket by value: shares PayloadPtr with zero payload byte copy.
             (void)post_task([alive, policy, pkt](ConnectionWriter& writer) {
                 if (!alive->load(std::memory_order_acquire)) {
                     return;
@@ -387,9 +565,10 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
 
 SessionFactory make_http_flv_session_factory(std::shared_ptr<media::StreamHub> hub,
                                              std::chrono::milliseconds wait_timeout,
-                                             media::SlowReaderConfig slow_reader_config) {
-    return [hub = std::move(hub), wait_timeout, slow_reader_config] {
-        return std::make_unique<HttpFlvSession>(hub, wait_timeout, slow_reader_config);
+                                             media::SlowReaderConfig slow_reader_config,
+                                             std::shared_ptr<hls::HlsManager> hls) {
+    return [hub = std::move(hub), wait_timeout, slow_reader_config, hls = std::move(hls)] {
+        return std::make_unique<HttpFlvSession>(hub, wait_timeout, slow_reader_config, hls);
     };
 }
 

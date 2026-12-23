@@ -1,6 +1,7 @@
 #include "media/stream_hub.hpp"
 #include "net/server.hpp"
 #include "protocol/flv/http_session.hpp"
+#include "protocol/hls/hls_manager.hpp"
 #include "protocol/rtmp/chunk.hpp"
 #include "protocol/rtmp/registry.hpp"
 #include "protocol/rtmp/session.hpp"
@@ -74,28 +75,35 @@ int main(int argc, char** argv) {
         auto options = parse_options(argc, argv);
         auto registry = std::make_shared<streamrelay::rtmp::PublishRegistry>();
         auto hub = std::make_shared<streamrelay::media::StreamHub>();
+        auto hls = std::make_shared<streamrelay::hls::HlsManager>();
 
         streamrelay::rtmp::MediaObserver media_observer =
-            [hub](const streamrelay::rtmp::StreamKey& key, std::uint64_t generation,
-                  const streamrelay::rtmp::RtmpMessage& msg) {
+            [hub, hls](const streamrelay::rtmp::StreamKey& key, std::uint64_t generation,
+                       const streamrelay::rtmp::RtmpMessage& msg) {
                 const auto* data = reinterpret_cast<const std::uint8_t*>(msg.payload.data());
                 const std::size_t size = msg.payload.size();
+                const std::string key_str = key.to_string();
                 if (msg.type_id == streamrelay::rtmp::kMsgVideo) {
-                    (void)hub->on_video_tag(key.to_string(), generation, msg.timestamp, data, size);
+                    (void)hub->on_video_tag(key_str, generation, msg.timestamp, data, size);
+                    (void)hls->on_video_tag(key_str, generation, msg.timestamp, data, size);
                 } else if (msg.type_id == streamrelay::rtmp::kMsgAudio) {
-                    (void)hub->on_audio_tag(key.to_string(), generation, msg.timestamp, data, size);
+                    (void)hub->on_audio_tag(key_str, generation, msg.timestamp, data, size);
+                    (void)hls->on_audio_tag(key_str, generation, msg.timestamp, data, size);
                 } else if (msg.type_id == streamrelay::rtmp::kMsgDataAmf0) {
-                    (void)hub->on_metadata_tag(key.to_string(), generation, msg.timestamp, data,
-                                               size);
+                    (void)hub->on_metadata_tag(key_str, generation, msg.timestamp, data, size);
                 }
             };
 
         streamrelay::rtmp::PublishLifecycleObserver lifecycle_observer =
-            [hub](const streamrelay::rtmp::StreamKey& key, std::uint64_t generation, bool started) {
+            [hub, hls](const streamrelay::rtmp::StreamKey& key, std::uint64_t generation,
+                       bool started) {
+                const std::string key_str = key.to_string();
                 if (started) {
-                    (void)hub->on_publish_start(key.to_string(), generation);
+                    (void)hub->on_publish_start(key_str, generation);
+                    hls->on_publish_start(key_str, generation);
                 } else {
-                    (void)hub->on_publish_stop(key.to_string(), generation);
+                    (void)hub->on_publish_stop(key_str, generation);
+                    hls->on_publish_stop(key_str, generation);
                 }
             };
 
@@ -105,7 +113,8 @@ int main(int argc, char** argv) {
             options,
             streamrelay::rtmp::make_rtmp_session_factory(registry, std::move(media_observer),
                                                          std::move(lifecycle_observer)),
-            streamrelay::flv::make_http_flv_session_factory(hub),
+            streamrelay::flv::make_http_flv_session_factory(
+                hub, std::chrono::milliseconds(5000), {}, hls),
             std::move(on_tick));
         return 0;
     } catch (const std::exception& error) {

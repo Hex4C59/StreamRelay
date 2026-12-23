@@ -654,15 +654,16 @@ TEST(MediaStreamHub, AC12ConcurrentPublishSubscribeUnsubscribeStress) {
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&]() {
             while (!stop.load()) {
-                std::uint64_t last_media_seq = 0;
+                auto last_media_seq = std::make_shared<std::atomic<std::uint64_t>>(0);
                 auto res = hub.subscribe(
                     key,
-                    [&](const MediaPacket& p) {
+                    [last_media_seq, &order_violations](const MediaPacket& p) {
                         if (p.kind == PacketKind::kMediaFrame) {
-                            if (last_media_seq != 0 && p.sequence != last_media_seq + 1) {
+                            const std::uint64_t prev =
+                                last_media_seq->exchange(p.sequence, std::memory_order_acq_rel);
+                            if (prev != 0 && p.sequence != prev + 1) {
                                 order_violations.fetch_add(1);
                             }
-                            last_media_seq = p.sequence;
                         }
                     },
                     {}, std::chrono::milliseconds(200));
