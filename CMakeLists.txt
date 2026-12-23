@@ -78,6 +78,10 @@ add_executable(streamrelay src/main.cpp)
 target_link_libraries(streamrelay PRIVATE streamrelay_cluster streamrelay_flv streamrelay_hls streamrelay_rtmp streamrelay_media)
 configure_target(streamrelay)
 
+add_executable(streamrelay_loadtest tools/loadtest.cpp)
+target_link_libraries(streamrelay_loadtest PRIVATE Threads::Threads)
+configure_target(streamrelay_loadtest)
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest 1.17.0 EXACT CONFIG REQUIRED)
@@ -122,4 +126,9 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/process_test.py
                 $<TARGET_FILE:streamrelay> -v)
     set_tests_properties(process_lifecycle PROPERTIES TIMEOUT 60)
+
+    add_test(NAME loadtest_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/loadtest_test.py
+                $<TARGET_FILE:streamrelay> $<TARGET_FILE:streamrelay_loadtest> -v)
+    set_tests_properties(loadtest_smoke PROPERTIES TIMEOUT 60)
 endif()

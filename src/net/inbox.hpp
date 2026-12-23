@@ -3,17 +3,17 @@
 #include "connection.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace streamrelay {
 
-constexpr std::size_t kMaxOutboundTasks = 2048;
-constexpr std::size_t kMaxWorkerTasks = 4096;
+constexpr std::size_t kMaxOutboundTasks = 8192;
+constexpr std::size_t kMaxWorkerTasks = 32768;
 
 struct OutboundTask {
     ConnectionId id = 0;
@@ -32,7 +32,8 @@ public:
         std::deque<Connection> incoming;
         std::deque<OutboundTask> outbound;
         std::deque<WorkerTask> tasks;
-        std::array<ConnectionId, kCapacity> closing{};
+        std::vector<ConnectionId> closing;
+        std::vector<std::size_t> closing_indices;
     };
 
     bool post(Connection client) {
@@ -64,7 +65,14 @@ public:
 
     void request_close(ConnectionId id) {
         std::lock_guard lock(mutex_);
-        auto& pending = batch_.closing[id % kCapacity];
+        if (batch_.closing.empty()) {
+            batch_.closing.assign(kCapacity, 0);
+        }
+        const std::size_t slot = id % kCapacity;
+        auto& pending = batch_.closing[slot];
+        if (pending == 0) {
+            batch_.closing_indices.push_back(slot);
+        }
         pending = std::max(pending, id);
     }
 
@@ -76,7 +84,13 @@ public:
     Batch take() {
         Batch result;
         std::lock_guard lock(mutex_);
-        std::swap(result, batch_);
+        std::swap(result.incoming, batch_.incoming);
+        std::swap(result.outbound, batch_.outbound);
+        std::swap(result.tasks, batch_.tasks);
+        if (!batch_.closing_indices.empty()) {
+            std::swap(result.closing, batch_.closing);
+            std::swap(result.closing_indices, batch_.closing_indices);
+        }
         return result;
     }
 

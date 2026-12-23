@@ -34,6 +34,7 @@ struct WorkerDispatch {
     Inbox inbox;
     std::mutex wake_mutex;
     int wake_fd_ = -1;
+    std::atomic<bool> wake_pending{false};
 
     void notify();
     void detach();

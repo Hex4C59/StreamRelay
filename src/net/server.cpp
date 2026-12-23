@@ -10,6 +10,7 @@
 
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdexcept>
 #include <string>
@@ -131,6 +132,8 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
                 std::perror("SO_SNDBUF");
                 continue;
             }
+            const int nodelay = 1;
+            (void)setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
             workers[next]->submit(std::move(client), kind);
             next = (next + 1) % workers.size();
         }

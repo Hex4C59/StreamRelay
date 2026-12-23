@@ -2,7 +2,7 @@
 
 #include "connection.hpp"
 
-#include <map>
+#include <unordered_map>
 
 namespace streamrelay {
 
@@ -71,7 +71,7 @@ public:
     std::size_t alarm_count() const { return alarms_.size(); }
 
 private:
-    std::map<ConnectionId, Connection> clients_;
+    std::unordered_map<ConnectionId, Connection> clients_;
     Alarms alarms_;
 };
 

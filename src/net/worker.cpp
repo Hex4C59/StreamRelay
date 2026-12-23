@@ -56,6 +56,9 @@ private:
 }  // namespace
 
 void WorkerDispatch::notify() {
+    if (wake_pending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     std::lock_guard lock(wake_mutex);
     if (wake_fd_ < 0) {
         return;
@@ -189,6 +192,7 @@ SessionContext Worker::make_context(ConnectionId id) {
 void Worker::receive_clients() {
     eventfd_t count;
     while (eventfd_read(wake_.get(), &count) == 0 || errno == EINTR) {}
+    dispatch_->wake_pending.store(false, std::memory_order_release);
     auto batch = dispatch_->inbox.take();
     for (auto& entry : batch.incoming) {
         if (shutdown_.requested()) {
@@ -240,7 +244,8 @@ void Worker::receive_clients() {
             schedule(task.id, EPOLLOUT);
         }
     }
-    for (auto id : batch.closing) {
+    for (std::size_t slot : batch.closing_indices) {
+        const auto id = batch.closing[slot];
         if (id) {
             clients_.close(id);
         }
@@ -396,7 +401,7 @@ void Worker::expire(Time now) {
 }
 
 void Worker::loop() {
-    std::array<epoll_event, 64> events;
+    std::array<epoll_event, 256> events;
     for (;;) {
         arm_timer();
         const int wait_ms = ready_.empty() ? (on_tick_ ? 50 : -1) : 0;
