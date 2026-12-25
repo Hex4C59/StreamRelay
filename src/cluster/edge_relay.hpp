@@ -30,6 +30,7 @@ enum class AcquireStatus : std::uint8_t {
     kOk = 0,
     kConcurrencyLimited = 1,
     kShutdown = 2,
+    kUpstreamDenied = 3,
 };
 
 struct EdgeRelayConfig {
@@ -38,6 +39,7 @@ struct EdgeRelayConfig {
     std::chrono::milliseconds base_backoff{200};
     std::chrono::milliseconds max_backoff{5000};
     std::chrono::milliseconds jitter_max{100};
+    std::chrono::milliseconds deny_cooldown{3000};
     std::size_t max_concurrent_pulls = 64;
     std::uint64_t rng_seed = 0x5A17C0DEULL;
 };
@@ -106,6 +108,7 @@ private:
         RelayTimePoint hls_lease_until{};
         RelayTimePoint grace_deadline{};
         RelayTimePoint next_retry_at{};
+        RelayTimePoint deny_until{};
         std::uint32_t retry_attempt = 0;
         std::uint64_t pull_starts = 0;
         std::shared_ptr<UpstreamHandle> handle;

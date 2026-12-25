@@ -4,6 +4,8 @@
 #include "fd.hpp"
 #include "worker.hpp"
 
+#include <arpa/inet.h>
+#include <system_error>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -36,21 +38,35 @@ void prepare_diagnostics() {
     }
 }
 
-Fd bind_loopback(std::uint16_t port, std::uint16_t& bound_port, const char* label) {
-    Fd listener(checked(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), label));
-    const int reuse = 1;
-    checked(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), "reuse");
+Fd bind_listener_address(const std::string& ipv4, std::uint16_t port, std::uint16_t& bound_port,
+                         const char* label) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
-    auto* address = reinterpret_cast<sockaddr*>(&addr);
-    checked(bind(listener.get(), address, sizeof(addr)), "bind");
-    checked(listen(listener.get(), SOMAXCONN), "listen");
-    socklen_t length = sizeof(addr);
-    checked(getsockname(listener.get(), address, &length), "getsockname");
-    bound_port = ntohs(addr.sin_port);
-    return listener;
+    if (inet_pton(AF_INET, ipv4.c_str(), &addr.sin_addr) != 1) {
+        throw std::runtime_error(std::string(label) + " listen invalid IPv4 address: " + ipv4);
+    }
+    const std::string context = std::string(label) + " listen " + ipv4 + ":" +
+                                std::to_string(port);
+    try {
+        Fd listener(checked(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0),
+                            context.c_str()));
+        const int reuse = 1;
+        checked(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)),
+                "reuse");
+        auto* address = reinterpret_cast<sockaddr*>(&addr);
+        if (::bind(listener.get(), address, sizeof(addr)) != 0) {
+            const int err = errno;
+            throw std::system_error(err, std::generic_category(), context + " bind");
+        }
+        checked(listen(listener.get(), SOMAXCONN), context.c_str());
+        socklen_t length = sizeof(addr);
+        checked(getsockname(listener.get(), address, &length), "getsockname");
+        bound_port = ntohs(addr.sin_port);
+        return listener;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(context + " failed: " + error.what());
+    }
 }
 
 }  // namespace
@@ -69,13 +85,14 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
     std::uint16_t rtmp_port = 0;
     Fd listener;
     if (options.enable_primary) {
-        listener = bind_loopback(options.port, rtmp_port, "socket");
+        listener = bind_listener_address(options.listen_address, options.port, rtmp_port, "rtmp");
     }
 
     std::uint16_t http_port = 0;
     Fd http_listener;
     if (options.enable_http) {
-        http_listener = bind_loopback(options.http_port, http_port, "http socket");
+        http_listener =
+            bind_listener_address(options.listen_address, options.http_port, http_port, "http");
     }
 
     Fd poller(checked(epoll_create1(EPOLL_CLOEXEC), "epoll_create1"));
@@ -124,15 +141,15 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
         }
     }
 
-    constexpr const char* kLoopbackHost = "127.0.0.1";
+    const char* const bind_host = options.listen_address.c_str();
     constexpr const char* kSchemeSep = "://";
     if (options.enable_primary && options.enable_http) {
         std::printf("READY %s%s%s:%d %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep,
-                    kLoopbackHost, rtmp_port, "http", kSchemeSep, kLoopbackHost, http_port);
+                    bind_host, rtmp_port, "http", kSchemeSep, bind_host, http_port);
     } else if (options.enable_http) {
-        std::printf("READY %s%s%s:%d\n", "http", kSchemeSep, kLoopbackHost, http_port);
+        std::printf("READY %s%s%s:%d\n", "http", kSchemeSep, bind_host, http_port);
     } else {
-        std::printf("READY %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep, kLoopbackHost,
+        std::printf("READY %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep, bind_host,
                     rtmp_port);
     }
     std::fflush(stdout);

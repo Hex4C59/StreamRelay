@@ -215,6 +215,100 @@ TEST(AccessControlTest, ControlEndpointAuthIdempotencyAndStateQuery) {
     server.reset();
 }
 
+TEST(AccessControlTest, AC07AC10AC12RelayPurposeIsolationAndLifecycle) {
+    auto grants = std::make_shared<GrantStore>();
+    const Purpose kRelayUnderTest = Purpose::kRelay;
+    const auto future = now_ms() + 60000;
+    const std::string key = "__defaultVhost__/live/demo";
+
+    ASSERT_TRUE(grants->register_grant("relay-ticket", key, kRelayUnderTest, future));
+    EXPECT_TRUE(grants->verify("relay-ticket", key, kRelayUnderTest));
+    EXPECT_FALSE(grants->verify("relay-ticket", key, Purpose::kWatch));
+    EXPECT_FALSE(grants->verify("relay-ticket", key, Purpose::kPublish));
+
+    ASSERT_TRUE(grants->register_grant("watch-only", key, Purpose::kWatch, future));
+    EXPECT_FALSE(grants->verify("watch-only", key, kRelayUnderTest));
+    ASSERT_TRUE(grants->register_grant("pub-only", key, Purpose::kPublish, future));
+    EXPECT_FALSE(grants->verify("pub-only", key, kRelayUnderTest));
+
+    // Re-registering with a different purpose must not succeed or overwrite.
+    EXPECT_FALSE(grants->register_grant("relay-ticket", key, Purpose::kWatch, future));
+    EXPECT_FALSE(grants->register_grant("watch-only", key, kRelayUnderTest, future));
+
+    std::atomic<int> relay_closes{0};
+    std::atomic<int> watch_closes{0};
+    auto make_post = [](std::atomic<int>& counter) {
+        return [&counter](streamrelay::AsyncTaskFn fn) {
+            struct Writer final : streamrelay::ConnectionWriter {
+                std::atomic<int>& c;
+                explicit Writer(std::atomic<int>& counter) : c(counter) {}
+                std::size_t queued_bytes() const override { return 0; }
+                void push_unit(streamrelay::SendUnit) override {}
+                streamrelay::DropResult drop_pending_droppable() override { return {}; }
+                void close_after_flush() override {}
+                void close_now(std::string_view) override { ++c; }
+            };
+            Writer writer(counter);
+            fn(writer);
+            return true;
+        };
+    };
+    ASSERT_TRUE(grants->authorize("relay-ticket", key, kRelayUnderTest,
+                                  {101, {}, make_post(relay_closes), {}}));
+    ASSERT_TRUE(grants->authorize("watch-only", key, Purpose::kWatch,
+                                  {102, {}, make_post(watch_closes), {}}));
+
+    // Short-lived relay ticket expires and closes its own connection only.
+    ASSERT_TRUE(grants->register_grant("short-relay", key, kRelayUnderTest, now_ms() + 60));
+    ASSERT_TRUE(grants->authorize("short-relay", key, kRelayUnderTest,
+                                  {103, {}, make_post(relay_closes), {}}));
+    std::this_thread::sleep_for(90ms);
+    EXPECT_GE(grants->sweep_expired(), 1U);
+    EXPECT_FALSE(grants->verify("short-relay", key, kRelayUnderTest));
+    EXPECT_EQ(relay_closes.load(), 1);
+    EXPECT_EQ(watch_closes.load(), 0);
+
+    // Revoke relay ticket closes relay connections only; repeat revoke returns 0.
+    EXPECT_EQ(grants->revoke("relay-ticket"), 1U);
+    EXPECT_EQ(relay_closes.load(), 2);
+    EXPECT_EQ(watch_closes.load(), 0);
+    EXPECT_EQ(grants->revoke("relay-ticket"), 0U);
+    // Revoked unexpired ticket cannot be revived by re-registration.
+    EXPECT_FALSE(grants->register_grant("relay-ticket", key, kRelayUnderTest, future));
+
+    // Control endpoint accepts purpose=relay and rejects unknown purpose strings.
+    const std::string secret = "ctl-relay-secret";
+    const auto port = free_port();
+    auto grants2 = std::make_shared<GrantStore>();
+    ControlServer server(ControlConfig{port, secret}, grants2,
+                         [](const std::string&) { return streamrelay::access::StreamState{}; });
+    ASSERT_TRUE(server.started()) << server.start_error();
+    for (int i = 0; i < 50; ++i) {
+        if (!http_request(port, "GET /control/v1/streams?stream_key=x HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Control-Token: " +
+                                   secret + "\r\n\r\n").empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+
+    const std::string expires = std::to_string(now_ms() + 60000);
+    const auto relay_ok = http_request(
+        port, post_form("/control/v1/grants",
+                        "token=r1&stream_key=__defaultVhost__%2Flive%2Fdemo&purpose=relay&expires_at_ms=" + expires,
+                        secret));
+    EXPECT_NE(relay_ok.find("HTTP/1.1 200 OK"), std::string::npos) << relay_ok;
+    EXPECT_TRUE(grants2->verify("r1", key, kRelayUnderTest));
+    EXPECT_FALSE(grants2->verify("r1", key, Purpose::kWatch));
+
+    for (const char* bad_purpose : {"admin", "RELAY", ""}) {
+        const std::string body = std::string("token=bad&stream_key=__defaultVhost__%2Flive%2Fdemo&purpose=") +
+                                 bad_purpose + "&expires_at_ms=" + expires;
+        const auto resp = http_request(port, post_form("/control/v1/grants", body, secret));
+        EXPECT_NE(resp.find("HTTP/1.1 400 Bad Request"), std::string::npos) << bad_purpose;
+    }
+    EXPECT_EQ(grants2->size(), 1U);
+}
+
 class AccessEndpointTest : public ::testing::Test {
 protected:
     void SetUp() override {

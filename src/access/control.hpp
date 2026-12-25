@@ -19,6 +19,7 @@ namespace streamrelay::access {
 enum class Purpose : std::uint8_t {
     kPublish = 0,
     kWatch = 1,
+    kRelay = 2,
 };
 
 struct StreamState {

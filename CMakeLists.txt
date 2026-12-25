@@ -142,6 +142,16 @@ if(BUILD_TESTING)
                 $<TARGET_FILE:streamrelay> -v)
     set_tests_properties(access_process_lifecycle PROPERTIES TIMEOUT 60)
 
+    add_test(NAME listen_address_lifecycle
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/listen_address_test.py
+                $<TARGET_FILE:streamrelay> -v)
+    set_tests_properties(listen_address_lifecycle PROPERTIES TIMEOUT 60)
+
+    add_test(NAME auth_relay_process_lifecycle
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/auth_relay_process_test.py
+                $<TARGET_FILE:streamrelay> -v)
+    set_tests_properties(auth_relay_process_lifecycle PROPERTIES TIMEOUT 90)
+
     add_test(NAME loadtest_smoke
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/loadtest_test.py
                 $<TARGET_FILE:streamrelay> $<TARGET_FILE:streamrelay_loadtest> -v)

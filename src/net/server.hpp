@@ -14,6 +14,7 @@ namespace streamrelay {
 struct Options {
     std::uint16_t port = 0;
     std::uint16_t http_port = 8080;
+    std::string listen_address = "127.0.0.1";
     bool enable_primary = true;
     bool enable_http = false;
     int workers = 2;

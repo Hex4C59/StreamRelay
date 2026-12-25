@@ -78,13 +78,13 @@ StreamRelay SHALL 按 RTMP 1.0 简单握手流程处理新连接：接收 1 字�
 
 ### Requirement: 规范化流键并保证单发布者独占与代次隔离
 
-服务 SHALL 将 `tcUrl` 中的虚拟主机（缺失时默认 `__defaultVhost__`）、应用名以及 `publish` 中的流名规范化为唯一流键，剔除 `?` 后的查询参数、`.flv`/`.m3u8`/`.ts` 后缀与多余斜杠，并拒绝空段、`..` 或控制字符。同一规范化流键同时只允许一个活跃发布者，每次成功发布分配单调递增的 `stream_generation`；重复发布必须返回 `NetStream.Publish.BadName` 且不干扰原发布者；旧连接的延迟清理只能按 `(stream_key, stream_generation)` 释放自身占位。
+服务 SHALL 将 `tcUrl` 或 HTTP `Host` 中的虚拟主机、应用名以及流名规范化为唯一流键：主机缺失、`localhost`（忽略大小写）或任意合法 IP 字面量（IPv4 点分十进制或 IPv6 地址）统一映射为默认虚拟主机 `__defaultVhost__`；非 IP 的域名主机小写化后作为独立 `vhost`。同时剔除 `?` 后的查询参数、`.flv`/`.m3u8`/`.ts` 后缀与多余斜杠，并拒绝空段、`..`、控制字符、重复 `Host` 头或含非法字符的 `Host` 值。同一规范化流键同时只允许一个活跃发布者，每次成功发布分配单调递增的 `stream_generation`；重复发布必须返回 `NetStream.Publish.BadName` 且不干扰原发布者；旧连接的延迟清理只能按 `(stream_key, stream_generation)` 释放自身占位。
 
 #### Scenario: AC-10 流键规范化与非法路径拒绝
-- **GIVEN** 分别构造 `rtmp://127.0.0.1:1935/live` + `test?token=abc`、`rtmp://127.0.0.1/live/` + `test.flv`、`rtmp://example.com:1935/live` + `test`，以及含空流名、`../escape` 或控制字符的请求
+- **GIVEN** 分别构造 `rtmp://127.0.0.1:1935/live` + `test?token=abc`、`rtmp://192.168.1.20:1935/live/` + `test.flv`、`rtmp://[2001:db8::1]:1935/live` + `test`、HTTP `Host: 10.0.0.5:8080` 路径 `/live/test.flv`、`rtmp://Example.COM:1935/live` + `test`、`rtmp://example.com:1935/live` + `test`（Host 含重复头或控制字符的另测），以及含空流名、`../escape` 或控制字符的请求
 - **WHEN** 规范化器解析上述输入
-- **THEN** 前两者映射到同一规范化流键，带不同主机的请求映射到对应 `vhost` 的独立流键
-- **AND** 空流名、路径穿越和非法字符全部被拒绝，不产生发布占位
+- **THEN** 前四种输入映射到同一规范化流键 `__defaultVhost__/live/test`，而 `example.com` 主机映射到 `example.com/live/test`（与 `__defaultVhost__/live/test` 不同）
+- **AND** 空流名、路径穿越、重复 `Host` 头和非法字符全部被拒绝，不产生发布占位
 
 #### Scenario: AC-11 同键第二个发布者被拒且原流不受影响
 - **GIVEN** 发布者 A 已占用流键 `(__defaultVhost__, live, room1)` 并持续发送音视频消息

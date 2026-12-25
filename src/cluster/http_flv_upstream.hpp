@@ -25,7 +25,7 @@ bool parse_origin_endpoint(std::string_view spec, OriginEndpoint& out);
 class TcpHttpFlvUpstream final : public UpstreamTransport,
                                  public std::enable_shared_from_this<TcpHttpFlvUpstream> {
 public:
-    explicit TcpHttpFlvUpstream(OriginEndpoint origin);
+    explicit TcpHttpFlvUpstream(OriginEndpoint origin, std::string relay_token = {});
     ~TcpHttpFlvUpstream() override;
 
     std::shared_ptr<UpstreamHandle> start_pull(const std::string& stream_key,
@@ -46,6 +46,7 @@ private:
     void close_session(std::uint64_t session_id, bool notify, bool graceful_eof, int http_status);
 
     OriginEndpoint origin_;
+    std::string relay_token_;
     int epoll_fd_ = -1;
     int wake_fd_ = -1;
     std::atomic<bool> stop_{false};

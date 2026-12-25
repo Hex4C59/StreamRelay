@@ -33,6 +33,13 @@ struct StreamKeyHash {
     }
 };
 
+// Parses an authority ("host", "host:port", "[ipv6]", "[ipv6]:port").
+// On success returns true and sets host_out to the bare host (IPv6 without brackets)
+// and is_ip_out to whether host_out is an IPv4/IPv6 literal. Rejects embedded whitespace,
+// control characters, delimiters, multiple colons in bare hosts, and non-numeric or
+// out-of-range ports.
+bool parse_authority(std::string_view authority, std::string& host_out, bool& is_ip_out);
+
 std::optional<StreamKey> normalize_stream_key(std::string_view tc_url,
                                               std::string_view app_param,
                                               std::string_view publish_name);

@@ -90,6 +90,8 @@ HttpParseStatus HttpRequestParser::feed(std::string_view data, HttpRequest& out)
     HttpRequest req;
     req.method.assign(method.data(), method.size());
     req.target.assign(target.data(), target.size());
+    bool seen_host = false;
+    bool seen_relay_token = false;
 
     if (first_line_end != std::string_view::npos) {
         std::size_t pos = first_line_end + 2;
@@ -105,7 +107,33 @@ HttpParseStatus HttpRequestParser::feed(std::string_view data, HttpRequest& out)
             }
             const std::string name = to_lower(trim_ws(line.substr(0, colon)));
             if (name == "host") {
-                req.host = std::string(trim_ws(line.substr(colon + 1)));
+                if (seen_host) {
+                    return HttpParseStatus::kError;
+                }
+                seen_host = true;
+                const std::string_view value = trim_ws(line.substr(colon + 1));
+                std::string host_only;
+                bool is_ip = false;
+                if (!rtmp::parse_authority(value, host_only, is_ip)) {
+                    return HttpParseStatus::kError;
+                }
+                req.host.assign(value.data(), value.size());
+            } else if (name == "x-relay-token") {
+                if (seen_relay_token) {
+                    return HttpParseStatus::kError;
+                }
+                seen_relay_token = true;
+                const std::string_view value = trim_ws(line.substr(colon + 1));
+                if (value.size() > 256) {
+                    return HttpParseStatus::kError;
+                }
+                for (unsigned char c : value) {
+                    if (c <= 0x20 || c == 0x7F) {
+                        return HttpParseStatus::kError;
+                    }
+                }
+                req.has_relay_token = true;
+                req.relay_token.assign(value.data(), value.size());
             }
         }
     }
@@ -144,6 +172,11 @@ bool normalize_http_stream_key(std::string_view host, std::string_view target,
 
     std::string tc_url = "rtmp://";
     if (!host.empty()) {
+        std::string host_only;
+        bool is_ip = false;
+        if (!rtmp::parse_authority(host, host_only, is_ip)) {
+            return false;
+        }
         tc_url.append(host.data(), host.size());
     } else {
         tc_url.append("127.0.0.1");
@@ -199,21 +232,47 @@ void HttpFlvSession::on_close() {
     alive_->store(false, std::memory_order_release);
     unsubscribe_if_needed();
     release_relay_if_needed();
-    if (grants_ && !watch_token_.empty()) {
-        grants_->detach(watch_token_, ctx_.connection_id);
-        watch_token_.clear();
+    if (grants_ && !bound_token_.empty()) {
+        grants_->detach(bound_token_, ctx_.connection_id);
+        bound_token_.clear();
     }
 }
 
-bool HttpFlvSession::authorize(std::string_view target, std::string_view stream_key,
-                               ConnectionSink& sink) {
+bool HttpFlvSession::authorize(const HttpRequest& req, std::string_view stream_key,
+                               bool allow_relay_header, ConnectionSink& sink) {
+    // Unauthenticated mode keeps open access and ignores credential headers/queries alike.
     if (!grants_) return true;
-    const auto token = access::token_from_query(target);
+    if (req.has_relay_token) {
+        // Combining X-Relay-Token with ?token= is always an ambiguous request (400).
+        if (!access::token_from_query(req.target).empty()) {
+            sink.send(build_http_simple_response(400, "Bad Request", "ambiguous relay credential\n"));
+            return false;
+        }
+        // X-Relay-Token only authenticates HTTP-FLV; HLS still requires a watch ticket (403).
+        if (!allow_relay_header) {
+            sink.send(build_http_simple_response(403, "Forbidden", "relay token not allowed for hls\n"));
+            return false;
+        }
+        if (req.relay_token.empty()) {
+            sink.send(build_http_simple_response(403, "Forbidden", "invalid relay token\n"));
+            return false;
+        }
+        if (grants_) {
+            if (!grants_->authorize(req.relay_token, stream_key, access::Purpose::kRelay, ctx_)) {
+                sink.send(build_http_simple_response(403, "Forbidden", "invalid relay token\n"));
+                return false;
+            }
+            bound_token_.assign(req.relay_token);
+        }
+        return true;
+    }
+    if (!grants_) return true;
+    const auto token = access::token_from_query(req.target);
     if (!grants_->authorize(token, stream_key, access::Purpose::kWatch, ctx_)) {
         sink.send(build_http_simple_response(403, "Forbidden", "invalid watch token\n"));
         return false;
     }
-    watch_token_.assign(token);
+    bound_token_.assign(token);
     return true;
 }
 
@@ -259,7 +318,7 @@ SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
         sink.send(build_http_simple_response(400, "Bad Request", "invalid stream path\n"));
         return SessionAction::kClose;
     }
-    if (!authorize(req.target, key, sink)) {
+    if (!authorize(req, key, /*allow_relay_header=*/false, sink)) {
         return SessionAction::kClose;
     }
 
@@ -268,7 +327,8 @@ SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
         return SessionAction::kClose;
     }
 
-    if (relay_hooks_.touch_hls && !relay_hooks_.touch_hls(key)) {
+    if (relay_hooks_.touch_hls &&
+        relay_hooks_.touch_hls(key) != RelayAcquireResult::kOk) {
         sink.send(build_http_simple_response(503, "Service Unavailable", "relay concurrency limit\n"));
         return SessionAction::kClose;
     }
@@ -350,7 +410,7 @@ SessionAction HttpFlvSession::handle_hls_segment(const HttpRequest& req,
         sink.send(build_http_simple_response(400, "Bad Request", "invalid stream path\n"));
         return SessionAction::kClose;
     }
-    if (!authorize(req.target, key, sink)) {
+    if (!authorize(req, key, /*allow_relay_header=*/false, sink)) {
         return SessionAction::kClose;
     }
 
@@ -359,8 +419,10 @@ SessionAction HttpFlvSession::handle_hls_segment(const HttpRequest& req,
         return SessionAction::kClose;
     }
 
-    if (relay_hooks_.touch_hls) {
-        (void)relay_hooks_.touch_hls(key);
+    if (relay_hooks_.touch_hls &&
+        relay_hooks_.touch_hls(key) != RelayAcquireResult::kOk) {
+        sink.send(build_http_simple_response(503, "Service Unavailable", "relay touch failed\n"));
+        return SessionAction::kClose;
     }
 
     auto seg = hls_->get_segment(key, seq);
@@ -445,14 +507,19 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
         return SessionAction::kClose;
     }
     stream_key_ = key;
-    if (!authorize(req.target, key, sink)) {
+    if (!authorize(req, key, /*allow_relay_header=*/true, sink)) {
         stream_key_.clear();
         return SessionAction::kClose;
     }
 
     if (relay_hooks_.acquire_flv) {
-        if (!relay_hooks_.acquire_flv(stream_key_)) {
-            sink.send(build_http_simple_response(503, "Service Unavailable", "relay concurrency limit\n"));
+        const RelayAcquireResult acq = relay_hooks_.acquire_flv(stream_key_);
+        if (acq != RelayAcquireResult::kOk) {
+            const char* reason = acq == RelayAcquireResult::kUpstreamDenied
+                                     ? "upstream denied\n"
+                                     : "relay concurrency limit\n";
+            sink.send(build_http_simple_response(503, "Service Unavailable", reason));
+            stream_key_.clear();
             return SessionAction::kClose;
         }
         relay_acquired_.store(true, std::memory_order_release);
@@ -524,16 +591,24 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
             });
         };
 
-        auto on_end = [alive, post_task](std::uint64_t) {
+        auto on_end = [alive, streaming, post_task](std::uint64_t) {
             if (!alive->load(std::memory_order_acquire)) {
                 return;
             }
-            (void)post_task([alive](ConnectionWriter& writer) {
+            (void)post_task([alive, streaming](ConnectionWriter& writer) {
                 if (!alive->load(std::memory_order_acquire)) {
                     return;
                 }
-                writer.push_unit(encode_raw_bytes_unit(std::string(http_chunk_terminator()),
-                                                       /*droppable=*/false));
+                if (streaming->load(std::memory_order_acquire)) {
+                    writer.push_unit(encode_raw_bytes_unit(std::string(http_chunk_terminator()),
+                                                           /*droppable=*/false));
+                } else {
+                    // No 200 response header has been sent yet: emit a valid HTTP status response.
+                    writer.push_unit(encode_raw_bytes_unit(
+                        build_http_simple_response(503, "Service Unavailable",
+                                                   "stream ended before ready\n"),
+                        /*droppable=*/false));
+                }
                 writer.close_after_flush();
             });
         };

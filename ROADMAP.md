@@ -24,7 +24,9 @@
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**当前收尾**　StreamRelay 独立里程碑（M0–M3.2）已有验收归档记录；媒体鉴权改动已于 2026-12-25 验收，补齐边界用例后四套回归各 85/85 通过，鉴权 HLS 已用 VLC 真实播放；详见[验证记录](docs/media-access-control-verification.md#8-鉴权边界测试与修复)。本次完成本地提交，未推送或部署。跨机监听、鉴权 Origin–Edge、长时间 / 鉴权模式容量验证和 M1.5 VLC 首帧优化均未在本次扩展实现；LiveMesh M4 双侧压测按需另定范围。
+**当前收尾**　StreamRelay 独立里程碑（M0–M3.2）已有验收归档记录；媒体鉴权改动已于 2026-12-25 验收，补齐边界用例后四套回归各 85/85 通过，鉴权 HLS 已用 VLC 真实播放；详见[验证记录](docs/media-access-control-verification.md#8-鉴权边界测试与修复)。跨机监听、鉴权 Origin–Edge、长时间 / 鉴权模式容量验证和 M1.5 VLC 首帧优化未包含在媒体鉴权验收内；LiveMesh M4 双侧压测按需另定范围。
+
+**后续补充变更（2026-12-25 已验收并归档）**　`add-configurable-listen-address`（`--listen` 监听地址、IP/localhost 归一 `__defaultVhost__`、Host 头严格校验，[归档记录](openspec/changes/archive/2026-12-25-add-configurable-listen-address/tasks.md)）与 `add-authenticated-origin-relay`（`relay` 回源票据、`X-Relay-Token`、Edge `--origin-relay-token`、401/403 冷却防打源与冷流结束响应修复，[归档记录](openspec/changes/archive/2026-12-25-add-authenticated-origin-relay/tasks.md)）已于 2026-12-25 验收并同步正式规格，四套 Linux 预设全量 CTest 各 94/94 通过，独立 Release 进程测试全过；本地改动未提交，验收不包含跨物理机部署与 TLS 加密回源。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 

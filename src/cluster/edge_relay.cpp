@@ -127,6 +127,11 @@ void EdgeRelayManager::execute_stop(const PendingStop& stop) {
                      stop.stream_key.c_str(),
                      static_cast<unsigned long long>(stop.relay_generation),
                      stop.reason ? stop.reason : "stopped");
+        if (stop.reason != nullptr && std::string_view(stop.reason) == "upstream_denied") {
+            std::fprintf(stderr, "EDGE_RELAY_DENIED key=%s cooldown_ms=%lld\n",
+                         stop.stream_key.c_str(),
+                         static_cast<long long>(config_.deny_cooldown.count()));
+        }
         std::fflush(stderr);
     }
 }
@@ -142,6 +147,13 @@ AcquireStatus EdgeRelayManager::acquire_flv(const std::string& stream_key, Relay
             return AcquireStatus::kShutdown;
         }
         auto& entry = streams_[stream_key];
+        if (entry.deny_until != RelayTimePoint{}) {
+            if (entry.state == RelayState::kIdle && now >= entry.deny_until) {
+                entry.deny_until = RelayTimePoint{};
+            } else {
+                return AcquireStatus::kUpstreamDenied;
+            }
+        }
         if (entry.state == RelayState::kIdle) {
             if (active_pulls_ >= config_.max_concurrent_pulls) {
                 return AcquireStatus::kConcurrencyLimited;
@@ -250,6 +262,13 @@ AcquireStatus EdgeRelayManager::touch_hls(const std::string& stream_key, RelayTi
             return AcquireStatus::kShutdown;
         }
         auto& entry = streams_[stream_key];
+        if (entry.deny_until != RelayTimePoint{}) {
+            if (entry.state == RelayState::kIdle && now >= entry.deny_until) {
+                entry.deny_until = RelayTimePoint{};
+            } else {
+                return AcquireStatus::kUpstreamDenied;
+            }
+        }
         const RelayTimePoint new_lease = now + config_.hls_lease;
         if (entry.state == RelayState::kIdle) {
             if (active_pulls_ >= config_.max_concurrent_pulls) {
@@ -360,7 +379,6 @@ void EdgeRelayManager::on_upstream_tag(const std::string& stream_key, std::uint6
 void EdgeRelayManager::on_upstream_closed(const std::string& stream_key, std::uint64_t generation,
                                           bool graceful_eof, int http_status, RelayTimePoint now) {
     (void)graceful_eof;
-    (void)http_status;
     PendingStop pending_stop;
     bool need_stop = false;
 
@@ -376,6 +394,11 @@ void EdgeRelayManager::on_upstream_closed(const std::string& stream_key, std::ui
         }
         auto& entry = it->second;
         const RelayState prev_state = entry.state;
+        if (prev_state == RelayState::kIdle) {
+            // Connection is already torn down: duplicate late close events must be idempotent
+            // (never slide deny_until or re-stop the stream).
+            return;
+        }
         if (entry.has_slot) {
             --active_pulls_;
             entry.has_slot = false;
@@ -385,39 +408,56 @@ void EdgeRelayManager::on_upstream_closed(const std::string& stream_key, std::ui
         pending_stop.reason = "upstream_closed";
         pending_stop.handle = std::move(entry.handle);
 
-        const bool demand = has_demand_locked(entry, now);
-        if (prev_state == RelayState::kLive || prev_state == RelayState::kGrace) {
+        if (http_status == 401 || http_status == 403) {
+            // Origin explicitly denied relay credentials: stop retrying for a fixed cooldown
+            // window. Rejected requests during cooldown do not extend deny_until.
+            entry.state = RelayState::kIdle;
+            entry.retry_attempt = 0;
+            entry.next_retry_at = RelayTimePoint{};
+            entry.hls_lease_until = RelayTimePoint{};
+            entry.grace_deadline = RelayTimePoint{};
+            entry.deny_until = now + config_.deny_cooldown;
             if (entry.hub_active) {
                 entry.hub_active = false;
                 pending_stop.stop_hub_generation = entry.hub_generation;
             }
+            pending_stop.reason = "upstream_denied";
             need_stop = true;
-            if (demand && prev_state == RelayState::kLive) {
-                entry.state = RelayState::kBackoff;
-                const auto delay = compute_backoff_locked(entry.retry_attempt);
-                entry.retry_attempt += 1;
-                entry.next_retry_at = now + delay;
-            } else {
-                entry.state = RelayState::kIdle;
-                entry.grace_deadline = RelayTimePoint{};
-                entry.retry_attempt = 0;
-            }
-        } else if (prev_state == RelayState::kConnecting) {
-            if (demand) {
-                // Keep hub_active so waiting viewers in StreamHub stay queued up to wait_timeout.
-                entry.state = RelayState::kBackoff;
-                const auto delay = compute_backoff_locked(entry.retry_attempt);
-                entry.retry_attempt += 1;
-                entry.next_retry_at = now + delay;
-                need_stop = (pending_stop.handle != nullptr);
-            } else {
-                entry.state = RelayState::kIdle;
-                entry.retry_attempt = 0;
+        } else {
+            const bool demand = has_demand_locked(entry, now);
+            if (prev_state == RelayState::kLive || prev_state == RelayState::kGrace) {
                 if (entry.hub_active) {
                     entry.hub_active = false;
                     pending_stop.stop_hub_generation = entry.hub_generation;
                 }
                 need_stop = true;
+                if (demand && prev_state == RelayState::kLive) {
+                    entry.state = RelayState::kBackoff;
+                    const auto delay = compute_backoff_locked(entry.retry_attempt);
+                    entry.retry_attempt += 1;
+                    entry.next_retry_at = now + delay;
+                } else {
+                    entry.state = RelayState::kIdle;
+                    entry.grace_deadline = RelayTimePoint{};
+                    entry.retry_attempt = 0;
+                }
+            } else if (prev_state == RelayState::kConnecting) {
+                if (demand) {
+                    // Keep hub_active so waiting viewers in StreamHub stay queued up to wait_timeout.
+                    entry.state = RelayState::kBackoff;
+                    const auto delay = compute_backoff_locked(entry.retry_attempt);
+                    entry.retry_attempt += 1;
+                    entry.next_retry_at = now + delay;
+                    need_stop = (pending_stop.handle != nullptr);
+                } else {
+                    entry.state = RelayState::kIdle;
+                    entry.retry_attempt = 0;
+                    if (entry.hub_active) {
+                        entry.hub_active = false;
+                        pending_stop.stop_hub_generation = entry.hub_generation;
+                    }
+                    need_stop = true;
+                }
             }
         }
     }

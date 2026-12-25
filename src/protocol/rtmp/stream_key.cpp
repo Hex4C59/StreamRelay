@@ -1,11 +1,27 @@
 #include "stream_key.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
+#include <cstdint>
 
 namespace streamrelay::rtmp {
 
 namespace {
+
+bool is_valid_port_text(std::string_view text) {
+    if (text.empty() || text.size() > 5) {
+        return false;
+    }
+    std::uint32_t value = 0;
+    for (unsigned char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        value = value * 10U + static_cast<std::uint32_t>(c - '0');
+    }
+    return value <= 65535U;
+}
 
 bool has_forbidden_chars(std::string_view text) {
     for (unsigned char ch : text) {
@@ -72,6 +88,60 @@ std::string strip_protocol_suffix(std::string_view stream) {
 
 }  // namespace
 
+bool parse_authority(std::string_view authority, std::string& host_out, bool& is_ip_out) {
+    host_out.clear();
+    is_ip_out = false;
+    if (authority.empty()) {
+        return false;
+    }
+    for (unsigned char c : authority) {
+        if (c <= 0x20 || c >= 0x7F || c == '@' || c == '/' || c == '\\' || c == '?' ||
+            c == '#' || c == ',') {
+            return false;
+        }
+    }
+
+    unsigned char addr_buf[16];
+    if (authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos || close <= 1) {
+            return false;
+        }
+        const std::string_view inside = authority.substr(1, close - 1);
+        if (inet_pton(AF_INET6, std::string(inside).c_str(), addr_buf) != 1) {
+            return false;
+        }
+        const std::string_view tail = authority.substr(close + 1);
+        if (!tail.empty() && (tail.front() != ':' || !is_valid_port_text(tail.substr(1)))) {
+            return false;
+        }
+        host_out.assign(inside.data(), inside.size());
+        is_ip_out = true;
+        return true;
+    }
+
+    const std::size_t first_colon = authority.find(':');
+    const std::string_view bare =
+        first_colon == std::string_view::npos ? authority : authority.substr(0, first_colon);
+    if (bare.empty()) {
+        return false;
+    }
+    if (first_colon != std::string_view::npos) {
+        const std::string_view port_text = authority.substr(first_colon + 1);
+        if (port_text.find(':') != std::string_view::npos || !is_valid_port_text(port_text)) {
+            return false;
+        }
+    }
+
+    host_out.assign(bare.data(), bare.size());
+    if (inet_pton(AF_INET, host_out.c_str(), addr_buf) == 1) {
+        is_ip_out = true;
+    } else if (host_out.find(':') != std::string::npos) {
+        return false;
+    }
+    return true;
+}
+
 std::optional<StreamKey> normalize_stream_key(std::string_view tc_url,
                                               std::string_view app_param,
                                               std::string_view publish_name) {
@@ -94,22 +164,26 @@ std::optional<StreamKey> normalize_stream_key(std::string_view tc_url,
             rest.remove_prefix(scheme_pos + 3);
         }
         const std::size_t slash = rest.find('/');
-        std::string_view authority =
+        const std::string_view authority =
             slash == std::string_view::npos ? rest : rest.substr(0, slash);
         if (slash != std::string_view::npos) {
             app_from_url = rest.substr(slash + 1);
         }
-        // Strip optional :port from authority.
-        const std::size_t colon = authority.rfind(':');
-        if (colon != std::string_view::npos) {
-            authority = authority.substr(0, colon);
-        }
-        const std::string lower_host = to_lower_ascii(authority);
-        if (!lower_host.empty() && lower_host != "127.0.0.1" && lower_host != "localhost") {
-            if (has_forbidden_chars(lower_host) || lower_host.find("..") != std::string::npos) {
+        if (!authority.empty()) {
+            std::string host_only;
+            bool is_ip = false;
+            if (!parse_authority(authority, host_only, is_ip)) {
                 return std::nullopt;
             }
-            vhost = lower_host;
+            const std::string lower_host = to_lower_ascii(host_only);
+            // IP literals (IPv4/IPv6) and localhost all refer to this server, so they
+            // share the default vhost; DNS names keep an explicit virtual host.
+            if (!is_ip && lower_host != "localhost") {
+                if (has_forbidden_chars(lower_host) || lower_host.find("..") != std::string::npos) {
+                    return std::nullopt;
+                }
+                vhost = lower_host;
+            }
         }
     }
 

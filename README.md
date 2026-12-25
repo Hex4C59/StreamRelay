@@ -20,7 +20,7 @@ ctest --preset debug
 ./build/debug/streamrelay --rtmp --port 1935 --http-port 8080
 ```
 
-等待唯一一行 `READY`，依次包含 RTMP 推流回环地址（默认端口 `1935`）和 HTTP-FLV 播放回环地址（默认端口 `8080`）。随后：
+等待唯一一行 `READY`，依次包含 RTMP 推流监听地址（默认 `127.0.0.1:1935`）和 HTTP-FLV 播放监听地址（默认 `127.0.0.1:8080`）。指定 `--listen` 时，`READY` 报告实际绑定地址（如 `--listen 0.0.0.0` 输出 `0.0.0.0:<port>`，此时回环与本机非回环网卡地址均可连接）。随后：
 
 - **RTMP 推流（OBS Studio）**：选择自定义 RTMP 服务，地址指向本机回环 `1935` 端口的 `/live` 应用，推流码填 `demo`（可带查询参数如 `demo?token=xxx`，日志自动脱敏）。
 - **HTTP-FLV 播放（VLC / flv.js）**：使用 HTTP 协议请求本机回环 `8080` 端口的 `/live/demo.flv`（与推流共享规范化流键 `__defaultVhost__/live/demo`；查询参数与 `.flv` 后缀不影响流键匹配）。
@@ -45,18 +45,20 @@ cmake --build build/server --parallel 4
 | 参数 | 范围 | 默认值 |
 | --- | --- | --- |
 | `--role` | `origin` 或 `edge`（`--rtmp` 等价于 `--role origin`） | `origin` |
-| `--origin` | `<host:port>`（仅 Edge 模式必填，端口 1 至 65535） | 无 |
+| `--origin` | `<host:port>` 或 IPv6 `<[addr]:port>`（仅 Edge 模式必填，端口 1 至 65535） | 无 |
 | `--origin-grace-ms` | 50 至 300000（Edge 无人观看宽限期毫秒） | 5000 |
 | `--origin-max-concurrent` | 1 至 1024（Edge 节点最大并发回源路数） | 64 |
 | `--port` | 0 至 65535，0 自动分配（Origin RTMP 推流端口） | 1935 |
 | `--http-port` | 0 至 65535，0 自动分配（HTTP-FLV / HLS 播放端口） | 8080 |
+| `--listen` | 规范点分十进制 IPv4 字面量（Origin RTMP/HTTP 与 Edge HTTP 共用绑定地址，不支持主机名或 IPv6） | `127.0.0.1` |
 | `--workers` | 1 至 32 | 2 |
 | `--idle-timeout-ms` | 1 至 3600000 | 30000 |
 | `--write-timeout-ms` | 1 至 3600000 | 5000 |
 | `--control-port` | 1 至 65535，仅回环监听，须与 `--control-token` 同时提供 | 无（关闭媒体鉴权） |
 | `--control-token` | 非空字符串，也可由 `STREAMRELAY_CONTROL_TOKEN` 提供 | 无（关闭媒体鉴权） |
+| `--origin-relay-token` | 非空不透明票据（仅 `--role edge` 可用，由 Origin 以 `purpose=relay` 登记） | 无（回源不带凭据） |
 
-启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据；票据通过 URL 查询参数 `?token=...` 传递，不参与流键规范化。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
+启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据（`?token=...` 查询参数，不参与流键规范化），Edge 回源 HTTP-FLV 可使用 `relay` 票据（`X-Relay-Token` 请求头，见下文“鉴权模式下的 Origin–Edge 回源”一节）。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
 
 ```sh
 ./build/debug/streamrelay --rtmp --port 1935 --http-port 8080 \
@@ -80,12 +82,64 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 
 未配置控制参数时，发布与播放入口保持原有开放行为，控制接口不监听。票据不持久化，重启后需重新登记。
 
+### 监听地址与流键虚拟主机（vhost）规则
+
+- **监听地址**：默认 `--listen 127.0.0.1` 只监听本机回环。传 `--listen 0.0.0.0` 监听所有本机 IPv4 网卡，传具体网卡 IPv4（如 `192.168.1.20`）则只在该地址监听，`127.0.0.1` 不开放媒体端口。`--listen` 只接受规范 IPv4 字面量（拒绝 `localhost`、IPv6、非四段缩写和重复参数），绑定非本机地址或端口被占用时输出含地址与 `bind` 原因的 `START_FAILED` 并立即非零退出，不残留已绑定的另一监听端口。
+- **流键 vhost 归一**：`tcUrl` 或 HTTP `Host` 中的主机为**任意 IP 字面量（IPv4/IPv6）或 `localhost`** 时，统一映射到默认虚拟主机 `__defaultVhost__`；只有非 IP 的域名（如 `example.com`）才作为独立 `vhost`。因此主播向 `rtmp://<网卡IP>:1935/live` 推流、观众向 `http://127.0.0.1:8080/live/demo.flv` 或 `http://<网卡IP>:8080/live/demo.flv` 拉流，命中的都是同一个 `__defaultVhost__/live/demo`。重复 `Host` 头、含空白/控制字符或非法端口的 `Host` 返回 `400 Bad Request`。
+- **跨机配合 LiveMesh 部署（无代码改动）**：将 StreamRelay 以 `--listen 0.0.0.0` 启动，把 LiveMesh 的 `--publish-base` / `--play-base`（或 `LIVEMESH_PUBLISH_BASE` / `LIVEMESH_PLAY_BASE`）配成该机器可达地址（例如 `rtmp://192.168.1.20:1935/live` 与 `http://192.168.1.20:8080/live`），LiveMesh 登记的 `__defaultVhost__/live/<live_id>` 票据即可正常命中。本次只在单机 WSL 的非回环网卡地址（`172.20.x.x`）做过回环外接口验证，未做多物理机实测。
+
+### 跨机监听与推流示例
+
+```sh
+# 在 IP 为 192.168.1.20 的 Linux 机器上监听所有网卡（无鉴权示例）
+./build/debug/streamrelay --rtmp --listen 0.0.0.0 --port 1935 --http-port 8080
+# 主播推流：rtmp://192.168.1.20:1935/live/demo
+# 观众播放：http://192.168.1.20:8080/live/demo.flv 或 http://192.168.1.20:8080/live/demo.m3u8
+# 注意：监听 0.0.0.0 且未开媒体鉴权时，同一网络内任何人都能推流/拉流，生产环境请配合控制票据或网络隔离。
+```
+
 控制请求头（含末尾空行）最多 8 KiB，正文最多 4 KiB。畸形字段、重复参数或超限请求返回 `400`；已知端点使用错误方法返回 `405`。撤销响应中的 `closed` 是成功投递的关闭任务数，不是已确认断开的连接数。Worker 普通任务队列满时仍会请求独立关闭，需通过对端断开及流状态判断结果。
+
+### 鉴权模式下的 Origin–Edge 回源（`purpose=relay` 与 `--origin-relay-token`）
+
+控制接口登记票据的 `purpose` 支持三种**严格隔离**的用途：
+
+| `purpose` | 凭据位置与适用范围 | 能否跨用途使用 |
+| --- | --- | --- |
+| `publish` | RTMP `publish` 的 `?token=`（或流名后缀 `?token=`） | 否：不能拉流 |
+| `watch` | HTTP-FLV / HLS 播放的 `?token=`（FLV/HLS 与分片 URL 自动带 `?token=`） | 否：不能推流，也不能放在 `X-Relay-Token` 里回源 |
+| `relay` | 回源专用请求头 `X-Relay-Token: <票据>`，**仅用于 HTTP-FLV** | 否：不能当 `?token=` 拉 FLV/HLS，不能推流 |
+
+- **Edge 配置**：在 Origin 的回环控制接口为对应流键 `__defaultVhost__/<app>/<stream>`（或域名 `<vhost>/<app>/<stream>`）登记 `purpose=relay` 的票据，然后在 Edge 启动参数中加 `--origin-relay-token <票据>`（或环境变量 `STREAMRELAY_ORIGIN_RELAY_TOKEN`）。Edge 向 Origin 发出的 HTTP-FLV 回源请求会带上 `X-Relay-Token: <票据>`，URL 中不带 `?token=`。
+- **角色与参数约束**：`--origin-relay-token` 和 `STREAMRELAY_ORIGIN_RELAY_TOKEN` 只允许用于 Edge；Origin 模式携带会 `START_FAILED` 非零退出。CLI 与环境变量同时提供但值不同时同样报错退出，错误与日志均不打印票据原文。
+- **Edge 本地观众鉴权独立**：Edge 自己的 `--control-port` / `--control-token` 用来登记和校验**本地观众**的 `watch` 票据，与 `--origin-relay-token` 互不干扰。四种组合均支持：Origin 鉴权 + Edge 透明分发（Edge 本地不开鉴权）、Origin 与 Edge 都开鉴权（两侧票据各自独立登记）、Origin 不鉴权 + Edge 鉴权、两者都不鉴权。Origin 未开鉴权时忽略 `X-Relay-Token`（与忽略 `?token=` 一致）。
+- **请求歧义与 `Host` 规则**：同时携带 `?token=` 和 `X-Relay-Token` 返回 `400 Bad Request`；重复 `X-Relay-Token` 返回 `400`；`X-Relay-Token` 用于 HLS 路径时若没有有效 `watch` 票据则返回 `403`。Edge 回源请求的 `Host` 头：默认流键（`__defaultVhost__`）写 `127.0.0.1:<上游端口>`（不会因 `--origin` 写域名而偏离默认 vhost），自定义域名 `vhost` 写该 `vhost:<上游端口>`，保证 Origin 端解析出的流键与 Edge 请求流键一致。
+- **撤销、到期与防打源冷却**：撤销或到期 `relay` 票据只会断开用该票据的活动回源连接（其他 `relay` 票据的回源和 `watch` 观众不受影响）。Origin 明确返回 `401`/`403` 表示凭据被拒绝时，Edge 进入固定 **3 秒冷却窗口**（`deny_cooldown`），期间该流的本地 HTTP-FLV / HLS 新请求立即返回 `503 Service Unavailable`（带完整 HTTP 状态行，已订阅但尚未就绪的观众同样立即收到 `503` 关闭），且**不发起上游重试、不延长冷却时间**；冷却结束且当前无在途拉流后，下一次观众请求才会重新尝试一次回源（所以补登记新票据后最多 3 秒即可自动恢复，无需重启 Edge）。上游 `404`/`504`/网络不可达仍按原有单计时器指数退避加抖动重试。已撤销但未过期的票据按 `GrantStore` 防复活规则不能用同名重新登记，换发新票据时需把 Edge `--origin-relay-token` 更新为新值。
+- **安全边界**：回源目前走明文 HTTP，`X-Relay-Token` 在链路上是明文 HTTP 头，仅适用于可信内网/VPC 或外部加密隧道，不要在不可信公网直接暴露。票据不持久化，Origin 重启后需要重新登记 `relay` 票据。
+
+```sh
+# 1) Origin 开启鉴权（监听所有网卡以便 Edge 连接）
+./build/debug/streamrelay --rtmp --listen 0.0.0.0 --port 1935 --http-port 8080 \
+  --control-port 1985 --control-token origin-ctl-secret
+
+# 2) 在 Origin 上登记 relay 票据（stream_key 需与实际推流一致）
+curl -X POST -H 'X-Control-Token: origin-ctl-secret' \
+  --data-urlencode 'token=my-edge-relay-ticket' \
+  --data-urlencode 'stream_key=__defaultVhost__/live/demo' \
+  --data-urlencode 'purpose=relay' \
+  --data-urlencode "expires_at_ms=$(( $(date +%s%3N) + 3600000 ))" \
+  http://127.0.0.1:1985/control/v1/grants
+
+# 3) Edge 携带回源票据拉流（本例 Edge 本地同时开启观众 watch 鉴权）
+./build/debug/streamrelay --role edge --origin 127.0.0.1:8080 --http-port 8081 \
+  --origin-relay-token my-edge-relay-ticket \
+  --control-port 1986 --control-token edge-ctl-secret
+```
 
 ### 当前部署与验证边界
 
-- RTMP 与 HTTP 媒体端口目前也只监听 `127.0.0.1`，尚无监听地址参数；已有独立验收与压测使用同机 / WSL 回环，不能视作跨物理机部署验收。控制接口保持回环限制。
-- 媒体鉴权验证覆盖单 Origin。Edge 的 HTTP-FLV 回源请求目前不携带票据，不能直接从开启鉴权的 Origin 拉流；鉴权节点间回源尚未实现，不能把无鉴权 Origin–Edge 的验证结果外推到该组合。
+- RTMP 与 HTTP 媒体端口默认监听 `127.0.0.1`，可通过 `--listen` 绑定本机非回环 IPv4 或 `0.0.0.0`（已在 WSL 非回环网卡地址 `172.20.x.x` 完成自动化推流、拉流与回源验证）。控制接口始终仅监听 `127.0.0.1`。跨物理机部署、公网链路与多网卡复杂路由尚未实测。
+- 媒体鉴权支持单 Origin 以及“鉴权 Origin → 一个或多个 Edge”的回源（通过 `purpose=relay` 票据与 `X-Relay-Token` 头）。已在单机回环与非回环网卡地址（`172.20.x.x`）完成多进程端到端验证（含本地观众鉴权与回源票据解耦、按票据撤销与恢复）；回源链路本身为明文 HTTP，跨公网 TLS 加密回源、RTMP 协议回源、自动票据续期尚未实现。
 - 鉴权回归结果、逐场景覆盖、历史 LiveMesh 联调证据与验收范围见[媒体鉴权补充验证记录](docs/media-access-control-verification.md)。该变更已于 2026-12-25 验收；验收记录不包含部署或推送授权。
 - M3.2 的千级指标来自无鉴权 HTTP-FLV、回环网络和 15–20 秒稳态窗口；TTFF 测量的是收到首个视频 IDR，不是播放器送显。详见[测量口径](docs/m3.2-tuning-report.md#3-负载模型与复现命令)。
 
@@ -100,6 +154,8 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 | CORS 预检 `OPTIONS` | HTTP `204 No Content`（含 `Access-Control-Allow-Origin: *`） |
 | 推流正常结束 | 观众收到 HTTP Chunked 终止块 `0\r\n\r\n` 后干净关闭（实测 VLC 触发 `EndReached`，flv.js 触发 `LOADING_COMPLETE`/`ended`） |
 | 开启鉴权后无票据/错票据/错用途/错流键/过期票据 | RTMP 收到 `NetStream.Publish.Unauthorized`，HTTP-FLV / HLS 播放列表与分片返回 `403 Forbidden` 并关闭连接 |
+| `X-Relay-Token` 与 `?token=` 同时携带，或重复 `X-Relay-Token` / `Host` 头 | HTTP `400 Bad Request` 并关闭连接（不订阅、不触发回源） |
+| Edge 回源被 Origin 以 `401`/`403` 拒绝 | Edge 进入 3 秒冷却窗口（不后台重试、不延长冷却），本地 FLV/HLS 请求立即返回 `503 Service Unavailable` 并关闭；冷却结束后自动允许重试一次 |
 | 撤销活动票据 | 对应发布或观看连接被关闭；发布撤销释放流键并结束订阅，观看撤销仅影响该票据的连接 |
 | 观众停读（慢连接） | 队列超过高水位 `512 KiB` 时保留已部分写出的队头并丢弃待发旧帧，等待队列回落至低水位 `128 KiB` 且新 IDR 到达后自动重发最新 Sequence Header 恢复；超过 `2 MiB` 硬上限、`write-timeout-ms` 或等待 IDR 超 `10 s` 时仅断开该观众并归零内存池占用，发布者与正常观众不受影响 |
 
@@ -113,7 +169,7 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 
 在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle` 和 `access_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 与 `python3 tests/access_process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle`、`access_process_lifecycle`、`listen_address_lifecycle` 和 `auth_relay_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py ./build/debug/streamrelay -v`、`python3 tests/access_process_test.py ./build/debug/streamrelay -v`、`python3 tests/listen_address_test.py ./build/debug/streamrelay -v` 与 `python3 tests/auth_relay_process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
 ## 目录与能力
 

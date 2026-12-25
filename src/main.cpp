@@ -9,6 +9,7 @@
 #include "protocol/rtmp/registry.hpp"
 #include "protocol/rtmp/session.hpp"
 
+#include <arpa/inet.h>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -33,6 +34,7 @@ struct CliConfig {
     streamrelay::Options options;
     streamrelay::cluster::OriginEndpoint origin;
     streamrelay::cluster::EdgeRelayConfig relay_config;
+    std::string origin_relay_token;
     bool has_control_port = false;
     bool has_control_token = false;
 };
@@ -45,6 +47,20 @@ int parse_int_in_range(std::string_view text, int minimum, int maximum, const st
         throw std::invalid_argument("invalid value for " + key);
     }
     return value;
+}
+
+std::string parse_listen_ipv4(std::string_view text) {
+    in_addr addr{};
+    if (text.empty() || text.size() > 15 ||
+        inet_pton(AF_INET, std::string(text).c_str(), &addr) != 1) {
+        throw std::invalid_argument("invalid value for --listen (expected IPv4 address)");
+    }
+    // inet_pton on glibc rejects non-canonical short forms like "127.1"; re-format to be certain.
+    char canonical[INET_ADDRSTRLEN]{};
+    if (inet_ntop(AF_INET, &addr, canonical, sizeof(canonical)) == nullptr || text != canonical) {
+        throw std::invalid_argument("invalid value for --listen (expected canonical IPv4 address)");
+    }
+    return std::string(text);
 }
 
 CliConfig parse_cli(int argc, char** argv) {
@@ -72,9 +88,10 @@ CliConfig parse_cli(int argc, char** argv) {
             continue;
         }
         if (key != "--role" && key != "--origin" && key != "--origin-grace-ms" &&
-            key != "--origin-max-concurrent" && key != "--port" && key != "--http-port" &&
-            key != "--workers" && key != "--idle-timeout-ms" && key != "--write-timeout-ms" &&
-            key != "--control-port" && key != "--control-token") {
+            key != "--origin-max-concurrent" && key != "--origin-relay-token" &&
+            key != "--port" && key != "--http-port" &&
+            key != "--listen" && key != "--workers" && key != "--idle-timeout-ms" &&
+            key != "--write-timeout-ms" && key != "--control-port" && key != "--control-token") {
             throw std::invalid_argument("unknown option " + key);
         }
         if (++i == argc) {
@@ -103,12 +120,19 @@ CliConfig parse_cli(int argc, char** argv) {
             has_edge_tuning = true;
             cfg.relay_config.max_concurrent_pulls =
                 static_cast<std::size_t>(parse_int_in_range(text, 1, 1024, key));
+        } else if (key == "--origin-relay-token") {
+            if (text.empty()) {
+                throw std::invalid_argument("empty --origin-relay-token");
+            }
+            cfg.origin_relay_token = std::string(text);
         } else if (key == "--port") {
             has_port_flag = true;
             cfg.options.port = static_cast<std::uint16_t>(parse_int_in_range(text, 0, 65535, key));
         } else if (key == "--http-port") {
             cfg.options.http_port =
                 static_cast<std::uint16_t>(parse_int_in_range(text, 0, 65535, key));
+        } else if (key == "--listen") {
+            cfg.options.listen_address = parse_listen_ipv4(text);
         } else if (key == "--workers") {
             cfg.options.workers = parse_int_in_range(text, 1, 32, key);
         } else if (key == "--idle-timeout-ms") {
@@ -133,6 +157,17 @@ CliConfig parse_cli(int argc, char** argv) {
         cfg.options.control_token = env_token;
         cfg.has_control_token = true;
     }
+    if (const char* env_relay_token = std::getenv("STREAMRELAY_ORIGIN_RELAY_TOKEN");
+        env_relay_token != nullptr && env_relay_token[0] != '\0') {
+        if (cfg.role != ServerRole::kEdge) {
+            throw std::invalid_argument("STREAMRELAY_ORIGIN_RELAY_TOKEN requires --role edge");
+        }
+        if (!cfg.origin_relay_token.empty() && cfg.origin_relay_token != env_relay_token) {
+            throw std::invalid_argument("conflicting --origin-relay-token and environment token");
+        }
+        cfg.origin_relay_token = env_relay_token;
+    }
+
     if (cfg.has_control_port != cfg.has_control_token) {
         throw std::invalid_argument("--control-port and --control-token must be provided together");
     }
@@ -156,7 +191,7 @@ CliConfig parse_cli(int argc, char** argv) {
         cfg.options.enable_primary = false;
         cfg.options.enable_http = true;
     } else {
-        if (has_origin_flag || has_edge_tuning) {
+        if (has_origin_flag || has_edge_tuning || !cfg.origin_relay_token.empty()) {
             throw std::invalid_argument("origin relay options require --role edge");
         }
     }
@@ -176,17 +211,26 @@ int main(int argc, char** argv) {
         }
 
         if (cfg.role == ServerRole::kEdge) {
-            auto upstream = std::make_shared<streamrelay::cluster::TcpHttpFlvUpstream>(cfg.origin);
+            auto upstream = std::make_shared<streamrelay::cluster::TcpHttpFlvUpstream>(
+                cfg.origin, cfg.origin_relay_token);
             auto relay = std::make_shared<streamrelay::cluster::EdgeRelayManager>(
                 hub, hls, upstream, cfg.relay_config);
 
+            auto map_acquire = [](streamrelay::cluster::AcquireStatus st) {
+                using streamrelay::flv::RelayAcquireResult;
+                if (st == streamrelay::cluster::AcquireStatus::kOk) return RelayAcquireResult::kOk;
+                if (st == streamrelay::cluster::AcquireStatus::kUpstreamDenied) {
+                    return RelayAcquireResult::kUpstreamDenied;
+                }
+                return RelayAcquireResult::kLimited;
+            };
             streamrelay::flv::EdgeRelayHooks hooks;
-            hooks.acquire_flv = [relay](const std::string& key) {
-                return relay->acquire_flv(key) == streamrelay::cluster::AcquireStatus::kOk;
+            hooks.acquire_flv = [relay, map_acquire](const std::string& key) {
+                return map_acquire(relay->acquire_flv(key));
             };
             hooks.release_flv = [relay](const std::string& key) { relay->release_flv(key); };
-            hooks.touch_hls = [relay](const std::string& key) {
-                return relay->touch_hls(key) == streamrelay::cluster::AcquireStatus::kOk;
+            hooks.touch_hls = [relay, map_acquire](const std::string& key) {
+                return map_acquire(relay->touch_hls(key));
             };
             hooks.is_pulling = [relay](const std::string& key) {
                 return relay->is_stream_pulling(key);

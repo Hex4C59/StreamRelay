@@ -10,11 +10,19 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+#include <netinet/in.h>
+#include <net/if.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace streamrelay::cluster {
 namespace {
@@ -505,6 +513,190 @@ TEST(EdgeRelayTest, AC08_StaleGenerationCallbacksNeverPolluteRebuiltStream) {
     relay->shutdown();
 }
 
+TEST(EdgeRelayTest, AC14_UpstreamRequestHostAndRelayTokenWireFormat) {
+    // Find a non-loopback local IPv4 (if present) to prove origin IP does not leak into Host for default vhost.
+    std::string non_loopback;
+    ::ifaddrs* ifa_head = nullptr;
+    if (::getifaddrs(&ifa_head) == 0) {
+        for (auto* ifa = ifa_head; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            const auto* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
+            if (ntohl(sin->sin_addr.s_addr) >> 24 == 127) continue;
+            char buf[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) != nullptr) {
+                non_loopback = buf;
+                break;
+            }
+        }
+        ::freeifaddrs(ifa_head);
+    }
+
+    struct ExpectedCase {
+        std::string key;
+        std::string origin_host;
+        std::string token;
+        std::string want_host;
+        bool want_token_hdr;
+    };
+    std::vector<ExpectedCase> cases = {
+        {"__defaultVhost__/live/demo", "127.0.0.1", "tok-secret-123", "127.0.0.1", true},
+        {"__defaultVhost__/live/demo", "127.0.0.1", "", "127.0.0.1", false},
+        {"live.example.com/live/demo", "127.0.0.1", "tok-secret-123", "live.example.com", true},
+    };
+    if (!non_loopback.empty()) {
+        cases.push_back({"__defaultVhost__/live/demo", non_loopback, "tok-secret-123", "127.0.0.1", true});
+    }
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.origin_host + " -> " + tc.key);
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(lfd, 0);
+        int one = 1;
+        (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = 0;
+        ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        ASSERT_EQ(::listen(lfd, 4), 0);
+        socklen_t len = sizeof(addr);
+        (void)getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len);
+        const std::uint16_t port = ntohs(addr.sin_port);
+
+        const std::string resp403 =
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+        std::promise<std::string> req_promise;
+        auto req_future = req_promise.get_future();
+        std::thread th([lfd, resp403, p = std::move(req_promise)]() mutable {
+            pollfd pfd{lfd, POLLIN, 0};
+            std::string req;
+            if (::poll(&pfd, 1, 3000) > 0) {
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    timeval tv{2, 0};
+                    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        req.append(buf, static_cast<std::size_t>(n));
+                    }
+                    (void)::send(cfd, resp403.data(), resp403.size(), MSG_NOSIGNAL);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    ::close(cfd);
+                }
+            }
+            p.set_value(req);
+            ::close(lfd);
+        });
+
+        OriginEndpoint origin{tc.origin_host, port};
+        TcpHttpFlvUpstream upstream(origin, tc.token);
+        UpstreamCallbacks cbs;
+        auto shared_promise = std::make_shared<std::promise<std::pair<bool, int>>>();
+        auto shared_future = shared_promise->get_future();
+        cbs.on_closed = [shared_promise](std::uint64_t, bool eof, int status) {
+            try { shared_promise->set_value({eof, status}); } catch (...) {}
+        };
+        auto handle = upstream.start_pull(tc.key, 77, std::move(cbs));
+        const bool closed_ok = handle != nullptr &&
+            shared_future.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        bool eof = false;
+        int status = -1;
+        if (closed_ok) { std::tie(eof, status) = shared_future.get(); }
+        if (handle) handle->cancel();
+        upstream.shutdown();
+        th.join();
+
+        ASSERT_NE(handle, nullptr);
+        ASSERT_TRUE(closed_ok);
+        EXPECT_FALSE(eof);
+        EXPECT_EQ(status, 403);
+        const bool req_ok = req_future.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+        const std::string req = req_ok ? req_future.get() : std::string{};
+        ASSERT_TRUE(req_ok);
+
+        const std::string expected_host = tc.want_host + ":" + std::to_string(port);
+        EXPECT_NE(req.find("GET /live/demo.flv HTTP/1.1\r\n"), std::string::npos) << req;
+        EXPECT_NE(req.find("Host: " + expected_host + "\r\n"), std::string::npos) << req;
+        if (tc.want_token_hdr) {
+            const std::string hdr = "X-Relay-Token: " + tc.token + "\r\n";
+            EXPECT_NE(req.find(hdr), std::string::npos) << req;
+            const auto first = req.find("X-Relay-Token:");
+            EXPECT_EQ(req.find("X-Relay-Token:", first + 1), std::string::npos);
+        } else {
+            EXPECT_EQ(req.find("X-Relay-Token"), std::string::npos);
+        }
+        EXPECT_EQ(req.find("?token="), std::string::npos);
+    }
+}
+
+TEST(EdgeRelayTest, AC15AC16UpstreamDeniedCooldownAndNonAuthBackoff) {
+    // Placeholder value 3 for upcoming AcquireStatus::kUpstreamDenied.
+    const AcquireStatus kDeniedExpected = static_cast<AcquireStatus>(3);
+    for (int status_code : {401, 403}) {
+        SCOPED_TRACE(status_code);
+        auto hub = std::make_shared<media::StreamHub>();
+        auto hls = std::make_shared<hls::HlsManager>();
+        auto transport = std::make_shared<FakeUpstreamTransport>();
+        EdgeRelayConfig cfg;
+        cfg.base_backoff = std::chrono::milliseconds(100);
+        cfg.jitter_max = std::chrono::milliseconds(0);
+        auto relay = std::make_shared<EdgeRelayManager>(hub, hls, transport, cfg);
+        const std::string key = "__defaultVhost__/live/denied";
+        const auto t0 = RelayClock::now();
+
+        ASSERT_EQ(relay->acquire_flv(key, t0), AcquireStatus::kOk);
+        ASSERT_EQ(transport->pull_count(), 1U);
+        const auto gen = relay->stream_generation(key);
+
+        // Upstream denies with 401/403 at t0+10ms.
+        relay->on_upstream_closed(key, gen, false, status_code, t0 + std::chrono::milliseconds(10));
+        EXPECT_EQ(relay->stream_state(key), RelayState::kIdle);
+        EXPECT_EQ(relay->active_pull_count(), 0U);
+
+        // Within cooldown: new FLV and HLS demands get kUpstreamDenied and never start a pull,
+        // and must NOT extend the cooldown deadline.
+        for (int i = 0; i < 20; ++i) {
+            const auto t = t0 + std::chrono::milliseconds(50 + i * 100);  // up to t0+1950ms
+            EXPECT_EQ(relay->acquire_flv(key, t), kDeniedExpected);
+            EXPECT_EQ(relay->touch_hls(key, t), kDeniedExpected);
+            relay->tick(t);
+        }
+        // Duplicate late on_closed for same generation while already Idle must be ignored (no deny_until slide).
+        relay->on_upstream_closed(key, gen, false, status_code, t0 + std::chrono::milliseconds(2800));
+        relay->tick(t0 + std::chrono::milliseconds(2950));
+        EXPECT_EQ(transport->pull_count(), 1U) << "cooldown must not trigger retry or extend itself";
+
+        // After original cooldown expires (t0 + 10 + 3000 = t0+3010), a new demand retries exactly once.
+        EXPECT_EQ(relay->acquire_flv(key, t0 + std::chrono::milliseconds(3011)), AcquireStatus::kOk);
+        EXPECT_EQ(transport->pull_count(), 2U);
+        relay->shutdown();
+    }
+
+    // Non-auth failures (404, 504, network error 0) still enter exponential backoff.
+    for (int status_code : {404, 504, 0}) {
+        SCOPED_TRACE(status_code);
+        auto hub = std::make_shared<media::StreamHub>();
+        auto hls = std::make_shared<hls::HlsManager>();
+        auto transport = std::make_shared<FakeUpstreamTransport>();
+        EdgeRelayConfig cfg;
+        cfg.base_backoff = std::chrono::milliseconds(200);
+        cfg.jitter_max = std::chrono::milliseconds(0);
+        auto relay = std::make_shared<EdgeRelayManager>(hub, hls, transport, cfg);
+        const std::string key = "__defaultVhost__/live/backoff_after_err";
+        const auto t0 = RelayClock::now();
+        ASSERT_EQ(relay->acquire_flv(key, t0), AcquireStatus::kOk);
+        relay->on_upstream_closed(key, relay->stream_generation(key), false, status_code, t0);
+        EXPECT_EQ(relay->stream_state(key), RelayState::kBackoff);
+        // Coalesced acquire while backoff returns kOk (still trying).
+        EXPECT_EQ(relay->acquire_flv(key, t0 + std::chrono::milliseconds(50)), AcquireStatus::kOk);
+        relay->tick(t0 + std::chrono::milliseconds(201));
+        EXPECT_EQ(transport->pull_count(), 2U);
+        relay->shutdown();
+    }
+}
+
 TEST(EdgeRelayTest, AC09_OriginEndpointParser) {
     OriginEndpoint ep;
     EXPECT_TRUE(parse_origin_endpoint("127.0.0.1:8080", ep));
@@ -521,6 +713,17 @@ TEST(EdgeRelayTest, AC09_OriginEndpointParser) {
     EXPECT_FALSE(parse_origin_endpoint("127.0.0.1:70000", ep));
     EXPECT_FALSE(parse_origin_endpoint("bad/host:8080", ep));
     EXPECT_FALSE(parse_origin_endpoint("127.0.0.1:abc", ep));
+
+    // IPv6 bracket form supported; bare IPv6 without brackets rejected as ambiguous.
+    EXPECT_TRUE(parse_origin_endpoint("[::1]:1935", ep));
+    EXPECT_EQ(ep.host, "::1");
+    EXPECT_EQ(ep.port, 1935);
+    EXPECT_TRUE(parse_origin_endpoint("[2001:db8::2]:8080", ep));
+    EXPECT_EQ(ep.host, "2001:db8::2");
+    EXPECT_EQ(ep.port, 8080);
+    EXPECT_FALSE(parse_origin_endpoint("::1:1935", ep));
+    EXPECT_FALSE(parse_origin_endpoint("[2001:db8::2]", ep));
+    EXPECT_FALSE(parse_origin_endpoint("[2001:db8::2]:0", ep));
 }
 
 }  // namespace

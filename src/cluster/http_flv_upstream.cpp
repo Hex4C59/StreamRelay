@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <utility>
@@ -39,22 +40,39 @@ bool build_flv_request_path(std::string_view stream_key, std::string& out_path) 
     return true;
 }
 
-bool resolve_ipv4(const OriginEndpoint& origin, sockaddr_in& out_addr) {
+bool resolve_address(const OriginEndpoint& origin, sockaddr_storage& out_addr, socklen_t& out_len) {
     std::memset(&out_addr, 0, sizeof(out_addr));
-    out_addr.sin_family = AF_INET;
-    out_addr.sin_port = htons(origin.port);
-    if (inet_pton(AF_INET, origin.host.c_str(), &out_addr.sin_addr) == 1) {
+    const char* host = origin.host.c_str();
+    in_addr v4{};
+    in6_addr v6{};
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(&out_addr);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(origin.port);
+        sin->sin_addr = v4;
+        out_len = sizeof(sockaddr_in);
+        return true;
+    }
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out_addr);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(origin.port);
+        sin6->sin6_addr = v6;
+        out_len = sizeof(sockaddr_in6);
         return true;
     }
     addrinfo hints{};
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
-    if (getaddrinfo(origin.host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) {
+    const std::string port_str = std::to_string(origin.port);
+    if (getaddrinfo(origin.host.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
         return false;
     }
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
-    out_addr.sin_addr = sin->sin_addr;
+    const std::size_t copy_len =
+        std::min(sizeof(sockaddr_storage), static_cast<std::size_t>(res->ai_addrlen));
+    std::memcpy(&out_addr, res->ai_addr, copy_len);
+    out_len = static_cast<socklen_t>(res->ai_addrlen);
     freeaddrinfo(res);
     return true;
 }
@@ -62,15 +80,31 @@ bool resolve_ipv4(const OriginEndpoint& origin, sockaddr_in& out_addr) {
 }  // namespace
 
 bool parse_origin_endpoint(std::string_view spec, OriginEndpoint& out) {
-    const std::size_t colon = spec.rfind(':');
-    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size()) {
-        return false;
-    }
-    const std::string_view host = spec.substr(0, colon);
-    const std::string_view port_str = spec.substr(colon + 1);
-    for (unsigned char c : host) {
-        if (c <= 0x20 || c >= 0x7F || c == '/' || c == ':') {
+    std::string_view host;
+    std::string_view port_str;
+    if (!spec.empty() && spec.front() == '[') {
+        const std::size_t close = spec.find(']');
+        if (close == std::string_view::npos || close + 2 >= spec.size() ||
+            spec[close + 1] != ':') {
             return false;
+        }
+        host = spec.substr(1, close - 1);
+        port_str = spec.substr(close + 2);
+        in6_addr addr6{};
+        if (inet_pton(AF_INET6, std::string(host).c_str(), &addr6) != 1) {
+            return false;
+        }
+    } else {
+        const std::size_t colon = spec.rfind(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size()) {
+            return false;
+        }
+        host = spec.substr(0, colon);
+        port_str = spec.substr(colon + 1);
+        for (unsigned char c : host) {
+            if (c <= 0x20 || c >= 0x7F || c == '/' || c == ':') {
+                return false;
+            }
         }
     }
     int port = 0;
@@ -132,7 +166,8 @@ private:
     std::atomic<bool> cancelled_{false};
 };
 
-TcpHttpFlvUpstream::TcpHttpFlvUpstream(OriginEndpoint origin) : origin_(std::move(origin)) {
+TcpHttpFlvUpstream::TcpHttpFlvUpstream(OriginEndpoint origin, std::string relay_token)
+    : origin_(std::move(origin)), relay_token_(std::move(relay_token)) {
     epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ < 0) {
         throw std::runtime_error("upstream epoll_create1 failed");
@@ -260,15 +295,16 @@ void TcpHttpFlvUpstream::handle_start(Command& cmd) {
         return;
     }
 
-    sockaddr_in addr{};
-    if (!resolve_ipv4(origin_, addr)) {
+    sockaddr_storage addr{};
+    socklen_t addr_len = 0;
+    if (!resolve_address(origin_, addr, addr_len)) {
         if (cmd.callbacks.on_closed) {
             cmd.callbacks.on_closed(cmd.generation, false, 0);
         }
         return;
     }
 
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const int fd = ::socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         if (cmd.callbacks.on_closed) {
             cmd.callbacks.on_closed(cmd.generation, false, 0);
@@ -276,7 +312,7 @@ void TcpHttpFlvUpstream::handle_start(Command& cmd) {
         return;
     }
 
-    const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), addr_len);
     if (rc < 0 && errno != EINPROGRESS) {
         ::close(fd);
         if (cmd.callbacks.on_closed) {
@@ -291,8 +327,26 @@ void TcpHttpFlvUpstream::handle_start(Command& cmd) {
     session->fd = fd;
     session->connecting = (rc < 0);
     session->callbacks = std::move(cmd.callbacks);
-    session->request = "GET " + req_path + " HTTP/1.1\r\nHost: " + origin_.host + ":" +
-                       std::to_string(origin_.port) + "\r\nConnection: close\r\n\r\n";
+    // Host header must normalize back to the exact stream_key on Origin:
+    // - default vhost uses 127.0.0.1 (not a DNS origin host which would become a domain vhost);
+    // - explicit domain vhost in stream_key is echoed as Host so Origin derives the same vhost.
+    std::string vhost;
+    const std::size_t vhost_slash = cmd.stream_key.find('/');
+    if (vhost_slash != std::string::npos) {
+        vhost = cmd.stream_key.substr(0, vhost_slash);
+    }
+    std::string host_header = "127.0.0.1";
+    if (!vhost.empty() && vhost != "__defaultVhost__") {
+        host_header = vhost;
+    }
+    session->request = "GET " + req_path + " HTTP/1.1\r\nHost: " + host_header + ":" +
+                       std::to_string(origin_.port) + "\r\n";
+    if (!relay_token_.empty()) {
+        session->request.append("X-Relay-Token: ");
+        session->request.append(relay_token_);
+        session->request.append("\r\n");
+    }
+    session->request.append("Connection: close\r\n\r\n");
 
     epoll_event ev{};
     ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;

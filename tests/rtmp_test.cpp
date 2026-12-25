@@ -313,6 +313,44 @@ TEST(RtmpStreamKey, AC10NormalizationAndPathRejection) {
     EXPECT_FALSE(normalize_stream_key("rtmp://127.0.0.1/live", "live", "bad\x01name").has_value());
 }
 
+TEST(RtmpStreamKey, AC10IpLiteralAndLocalhostMapToDefaultVhost) {
+    const char* urls[] = {
+        "rtmp://127.0.0.1:1935/live",
+        "rtmp://192.168.1.20:1935/live",
+        "rtmp://10.0.0.5:8080/live",
+        "rtmp://0.0.0.0:1935/live",
+        "rtmp://LOCALHOST:1935/live",
+        "rtmp://[2001:db8::1]:1935/live",
+        "rtmp://[::1]/live",
+    };
+    for (const char* url : urls) {
+        SCOPED_TRACE(url);
+        const auto key = normalize_stream_key(url, "", "test");
+        ASSERT_TRUE(key.has_value());
+        EXPECT_EQ(key->to_string(), "__defaultVhost__/live/test");
+    }
+
+    // Non-IP domain names still keep their own vhost.
+    const auto domain = normalize_stream_key("rtmp://Sub.Example.COM:1935/live", "", "test");
+    ASSERT_TRUE(domain.has_value());
+    EXPECT_EQ(domain->vhost, "sub.example.com");
+    EXPECT_NE(domain->to_string(), "__defaultVhost__/live/test");
+
+    // Malformed authorities must be rejected, not silently turned into vhosts.
+    const char* bad_urls[] = {
+        "rtmp://[2001:db8::1/live",
+        "rtmp://[2001:db8::1]:abc/live",
+        "rtmp://2001:db8::1:1935/live",
+        "rtmp://host:abc/live",
+        "rtmp://host:99999/live",
+        "rtmp://host:port:extra/live",
+    };
+    for (const char* url : bad_urls) {
+        SCOPED_TRACE(url);
+        EXPECT_FALSE(normalize_stream_key(url, "", "test").has_value());
+    }
+}
+
 TEST(RtmpSession, AC07AC08AC09SignalingMediaAndOutOfOrderRejection) {
     PublishRegistry registry;
     std::vector<RtmpMessage> received_media;

@@ -465,6 +465,8 @@ void ControlServer::handle_client(int fd) {
                 purpose = Purpose::kPublish;
             } else if (purpose_it->second == "watch") {
                 purpose = Purpose::kWatch;
+            } else if (purpose_it->second == "relay") {
+                purpose = Purpose::kRelay;
             } else {
                 valid = false;
             }

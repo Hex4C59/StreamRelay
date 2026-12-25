@@ -22,6 +22,8 @@ struct HttpRequest {
     std::string method;
     std::string target;
     std::string host;
+    std::string relay_token;
+    bool has_relay_token = false;
 };
 
 enum class HttpParseStatus : std::uint8_t {
@@ -43,10 +45,16 @@ private:
 bool normalize_http_stream_key(std::string_view host, std::string_view target,
                                std::string& out_key);
 
+enum class RelayAcquireResult : std::uint8_t {
+    kOk = 0,
+    kLimited = 1,
+    kUpstreamDenied = 2,
+};
+
 struct EdgeRelayHooks {
-    std::function<bool(const std::string& stream_key)> acquire_flv;
+    std::function<RelayAcquireResult(const std::string& stream_key)> acquire_flv;
     std::function<void(const std::string& stream_key)> release_flv;
-    std::function<bool(const std::string& stream_key)> touch_hls;
+    std::function<RelayAcquireResult(const std::string& stream_key)> touch_hls;
     std::function<bool(const std::string& stream_key)> is_pulling;
 };
 
@@ -68,7 +76,8 @@ public:
 private:
     void unsubscribe_if_needed();
     void release_relay_if_needed();
-    bool authorize(std::string_view target, std::string_view stream_key, ConnectionSink& sink);
+    bool authorize(const HttpRequest& req, std::string_view stream_key, bool allow_relay_header,
+                   ConnectionSink& sink);
     SessionAction handle_hls_playlist(const HttpRequest& req, std::string_view path_only,
                                       ConnectionSink& sink);
     SessionAction handle_hls_segment(const HttpRequest& req, std::string_view path_only,
@@ -89,7 +98,7 @@ private:
     std::atomic<bool> relay_acquired_{false};
     bool header_received_ = false;
     std::string stream_key_;
-    std::string watch_token_;
+    std::string bound_token_;
     std::uint64_t subscriber_id_ = 0;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
