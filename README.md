@@ -53,6 +53,41 @@ cmake --build build/server --parallel 4
 | `--workers` | 1 至 32 | 2 |
 | `--idle-timeout-ms` | 1 至 3600000 | 30000 |
 | `--write-timeout-ms` | 1 至 3600000 | 5000 |
+| `--control-port` | 1 至 65535，仅回环监听，须与 `--control-token` 同时提供 | 无（关闭媒体鉴权） |
+| `--control-token` | 非空字符串，也可由 `STREAMRELAY_CONTROL_TOKEN` 提供 | 无（关闭媒体鉴权） |
+
+启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据；票据通过 URL 查询参数 `?token=...` 传递，不参与流键规范化。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
+
+```sh
+./build/debug/streamrelay --rtmp --port 1935 --http-port 8080 \
+  --control-port 1985 --control-token ctl-secret
+# 登记票据（expires_at_ms 为 Unix epoch 毫秒）
+curl -X POST -H 'X-Control-Token: ctl-secret' \
+  --data-urlencode 'token=<opaque-ticket>' \
+  --data-urlencode 'stream_key=__defaultVhost__/live/demo' \
+  --data-urlencode 'purpose=publish' \
+  --data-urlencode "expires_at_ms=$(( $(date +%s%3N) + 900000 ))" \
+  http://127.0.0.1:1985/control/v1/grants
+# 查询真实流状态（publishing / generation / ready / subscribers）
+curl -H 'X-Control-Token: ctl-secret' \
+  --get --data-urlencode 'stream_key=__defaultVhost__/live/demo' \
+  http://127.0.0.1:1985/control/v1/streams
+# 撤销票据并关闭其活动连接
+curl -X POST -H 'X-Control-Token: ctl-secret' \
+  --data-urlencode 'token=<opaque-ticket>' \
+  http://127.0.0.1:1985/control/v1/grants/revoke
+```
+
+未配置控制参数时，发布与播放入口保持原有开放行为，控制接口不监听。票据不持久化，重启后需重新登记。
+
+控制请求头（含末尾空行）最多 8 KiB，正文最多 4 KiB。畸形字段、重复参数或超限请求返回 `400`；已知端点使用错误方法返回 `405`。撤销响应中的 `closed` 是成功投递的关闭任务数，不是已确认断开的连接数。Worker 普通任务队列满时仍会请求独立关闭，需通过对端断开及流状态判断结果。
+
+### 当前部署与验证边界
+
+- RTMP 与 HTTP 媒体端口目前也只监听 `127.0.0.1`，尚无监听地址参数；已有独立验收与压测使用同机 / WSL 回环，不能视作跨物理机部署验收。控制接口保持回环限制。
+- 媒体鉴权验证覆盖单 Origin。Edge 的 HTTP-FLV 回源请求目前不携带票据，不能直接从开启鉴权的 Origin 拉流；鉴权节点间回源尚未实现，不能把无鉴权 Origin–Edge 的验证结果外推到该组合。
+- 鉴权回归结果、逐场景覆盖、历史 LiveMesh 联调证据与验收范围见[媒体鉴权补充验证记录](docs/media-access-control-verification.md)。该变更已于 2026-12-25 验收；验收记录不包含部署或推送授权。
+- M3.2 的千级指标来自无鉴权 HTTP-FLV、回环网络和 15–20 秒稳态窗口；TTFF 测量的是收到首个视频 IDR，不是播放器送显。详见[测量口径](docs/m3.2-tuning-report.md#3-负载模型与复现命令)。
 
 ## 对端错误与断流行为
 
@@ -64,25 +99,28 @@ cmake --build build/server --parallel 4
 | 非法请求 / 路径穿越 / 超长头 | HTTP `400 Bad Request`（非 GET/OPTIONS 返回 `405 Method Not Allowed`）并关闭连接 |
 | CORS 预检 `OPTIONS` | HTTP `204 No Content`（含 `Access-Control-Allow-Origin: *`） |
 | 推流正常结束 | 观众收到 HTTP Chunked 终止块 `0\r\n\r\n` 后干净关闭（实测 VLC 触发 `EndReached`，flv.js 触发 `LOADING_COMPLETE`/`ended`） |
+| 开启鉴权后无票据/错票据/错用途/错流键/过期票据 | RTMP 收到 `NetStream.Publish.Unauthorized`，HTTP-FLV / HLS 播放列表与分片返回 `403 Forbidden` 并关闭连接 |
+| 撤销活动票据 | 对应发布或观看连接被关闭；发布撤销释放流键并结束订阅，观看撤销仅影响该票据的连接 |
 | 观众停读（慢连接） | 队列超过高水位 `512 KiB` 时保留已部分写出的队头并丢弃待发旧帧，等待队列回落至低水位 `128 KiB` 且新 IDR 到达后自动重发最新 Sequence Header 恢复；超过 `2 MiB` 硬上限、`write-timeout-ms` 或等待 IDR 超 `10 s` 时仅断开该观众并归零内存池占用，发布者与正常观众不受影响 |
 
 ### 正常停机与资源上限
 
 收到 SIGINT 或 SIGTERM 后停止接入和读取，只发送已经进入待发队列的内容。标准错误显示 `DRAINING`。所有工作线程共用首次停机起算的 2 秒期限，队列空即提前关闭。到期仍无法发送时报告 `drain_timeout`，放弃余量并正常退出。重复信号不会延长等待。
 
-接入上限为 256 条，含待交接连接。每个工作线程普通任务最多 64 项、跨线程定向出站任务最多 2048 项、零拷贝工作任务最多 4096 项。媒体负载由全局有界分级内存池分配（`2 KiB` / `16 KiB` / `64 KiB` / `256 KiB` 四档，总硬上限 `64 MiB`），HTTP-FLV 多观众通过 `sendmsg` 零拷贝共享只读负载。RTMP 连接输出上限 256 KiB，HTTP-FLV 播放连接慢读高低水位 `128 KiB / 512 KiB`、硬上限 `2 MiB`、IDR 等待上限 `10 s`；HTTP 请求头上限 8 KiB。RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
+媒体接入上限为 4096 条，含待交接连接（独立控制接口不占用媒体连接槽位）。每个工作线程待交接连接最多 64 条、跨线程定向出站任务最多 8192 项、连接工作任务最多 32768 项。媒体负载由全局有界分级内存池分配（`2 KiB` / `16 KiB` / `64 KiB` / `256 KiB` 四档，总硬上限 `64 MiB`），HTTP-FLV 多观众通过 `sendmsg` 零拷贝共享只读负载。RTMP 连接输出上限 256 KiB，HTTP-FLV 播放连接慢读高低水位 `128 KiB / 512 KiB`、硬上限 `2 MiB`、IDR 等待上限 `10 s`；HTTP 请求头上限 8 KiB。RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
 
 ## 准备单元测试环境
 
 在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）和 `process_lifecycle`（Python 黑盒进程测试，可通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle` 和 `access_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py ./build/debug/streamrelay -v` 与 `python3 tests/access_process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
 ## 目录与能力
 
 | 模块 | 当前职责或计划 |
 | --- | --- |
 | `src/main.cpp`、`src/net/` | 启动参数（Origin/Edge）、信号、单/双监听主从 Reactor、非阻塞连接、`sendmsg` 分散写队列、跨线程代次安全投递与限时停机 |
+| `src/access/` | 可选媒体鉴权票据存储、连接登记、主动断流与回环控制接口 |
 | `src/protocol/rtmp/` | 已实现简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥 |
 | `src/media/` | 已实现统一只读 MediaPacket、有界分级内存池、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅、非阻塞冷流等待与慢读高低水位/GOP 跳帧恢复 |
 | `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked 封装与客户端解封装、零拷贝 FLV Tag/PreviousTagSize 分散写、统一 HTTP 播放路由与慢读恢复/硬上限隔离 |

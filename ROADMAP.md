@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-23）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立路线图 M0–M3 全部收官。
+**当前进度（2026-12-25）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立路线图 M0–M3 全部收官。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -16,14 +16,15 @@
 
 | StreamRelay 进度 | StreamRelay 交付内容 | LiveMesh 可并行推进的工作 |
 | --- | --- | --- |
-| M0 | 复核工程基线，准备 M1.1 的网络与停机测试 | M2.6a 已验收，能在原后台仍运行时恢复业务连接和房间状态。现有开关播、观看和麦位使用模拟媒体 |
-| M1.1 至 M1.3 | 建立连接、接收 OBS 推流，验证可解码的缓存起点 | M2.6b 关键业务状态持久化仍是草案。确认并实现后可据此推进 M2.6c 单实例重启恢复，两步均可用模拟器验证。C2 本机预览也可独立进行 |
-| M1.4 至 M1.5 | 发布 HTTP-FLV 出口并完成独立验收 | 可准备适配器与测试播放器的地址交接。首次互通无需等待业务重启恢复、HLS 或边缘回源 |
-| M1 通过后 | 保留独立回归，另做[可选联调](#可选的下游互通验证) | C2 完成且单路协议可用后，C3 用自研 Windows 客户端实际发布、接收、解码和播放，单独验证音画同步 |
+| M0 | 工程基线与 Linux 构建、测试预设已完成 | 两项目分别维护工具链和验证记录，不依赖对端即可构建 |
+| M1.1 至 M1.3 | 连接、RTMP 接入、媒体与 GOP 缓存已完成 | LiveMesh M2.6b 持久化、M2.6c 单实例恢复已有验收记录；业务恢复不能替代真实媒体票据恢复验证 |
+| M1.4 至 M1.5 | HTTP-FLV 与 OBS / VLC / flv.js 独立验收已完成，VLC 首帧保留已知缺口 | LiveMesh C2、C3 与 C1 × C3 地址交接已有验收记录；自研客户端与通用播放器分别留证 |
+| M2 至 M3 | 内存复用、HLS、无鉴权回源与容量压测已完成 | LiveMesh M4 双侧容量联测仍按需开展，不从单侧压测推定业务在线容量 |
+| 可选媒体鉴权 | 票据登记、状态查询与主动断流已有实现及联调证据，补测与验收记录见[验证记录](docs/media-access-control-verification.md) | 实际支持 `--media-provider=streamrelay`；2026-12-25 已验收，RTC 不在本次范围 |
 
 StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或访问业务数据库。两个项目只通过公开协议和适配器协作。实现细节见[架构设计](ARCHITECTURE.md)。同一工作区可对照 LiveMesh 的[客户端节点](../live-mesh/ROADMAP.md#windows-客户端)、[断线与重启恢复](../live-mesh/ROADMAP.md#m26-断线与重启恢复)和[媒体联调](../live-mesh/ROADMAP.md#媒体联调)。
 
-**下一步**　StreamRelay 独立里程碑（M0–M3.2）全部验收并归档（千级并发调优结果见 [M3.2 调优报告](docs/m3.2-tuning-report.md)），后续可按需开展[可选的下游互通验证](#可选的下游互通验证)（与 LiveMesh 联调及 M4 双侧压测）或针对 M1.5 VLC 首帧缓冲做专项优化。
+**当前收尾**　StreamRelay 独立里程碑（M0–M3.2）已有验收归档记录；媒体鉴权改动已于 2026-12-25 验收，补齐边界用例后四套回归各 85/85 通过，鉴权 HLS 已用 VLC 真实播放；详见[验证记录](docs/media-access-control-verification.md#8-鉴权边界测试与修复)。本次完成本地提交，未推送或部署。跨机监听、鉴权 Origin–Edge、长时间 / 鉴权模式容量验证和 M1.5 VLC 首帧优化均未在本次扩展实现；LiveMesh M4 双侧压测按需另定范围。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -91,18 +92,18 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ## 可选的下游互通验证
 
-**首次联调条件**　StreamRelay M1 已独立通过，LiveMesh 已实现 StreamRelay 适配器，并能把实际播放地址受控交给测试播放器。当前 Go 后台仅装配模拟适配器，控制台的模拟提示为 `MOCK_ACCESS_GRANTED`。在真实地址交接可用前，只记录各自的独立测试。
+**联调现状（2026-12-25 核对）**　StreamRelay M1 已独立通过；LiveMesh 默认保留模拟适配器，也可通过 `--media-provider=streamrelay` 选择真实适配器。LiveMesh C3 与 C1 × C3 已有验收记录，媒体鉴权的真实发布、拉流解码、单观众撤权及整场停流已有技术证据；这不等于所有异常恢复场景和双侧容量均已验收。历史联调与本次补测分开记录，见[验证记录](docs/media-access-control-verification.md)。下表仍作为联合场景核对清单，不代表本轮全部重跑。
 
 | 联合场景 | 操作与可验收的结果 |
 | --- | --- |
 | 单路播放 | 在隔离环境由 OBS 经 RTMP 推流。通过 LiveMesh 获取 HTTP-FLV 地址，让播放器直连 StreamRelay。核对实际流、首帧、声音和连续播放 |
 | 仅业务连接断开 | 保持 OBS 和播放器的媒体连接，单独切断观众的 LiveMesh WebSocket，再按 LiveMesh M2.6a 回房。核对播放器是否连续播放、推流次数与流代次是否保持不变。业务回房和播放器收到画面分别记录 |
 | 同场断流重推 | 保持业务场次不变，断开 OBS 后重新发布。StreamRelay 更换流代次，播放器重连后显示新画面。媒体断开不自动关播，媒体重连不创建新场次 |
-| 关播后再开 | LiveMesh 结束原场次并创建新 `live_id`。另行停止原推流再开新流，核对新场次映射和新订阅，不混入旧画面或旧清理结果。记录手动停推操作，不能据此认定业务关播已使媒体停流 |
+| 关播后再开 | LiveMesh 结束原场次并创建新 `live_id`。鉴权模式下核对旧发布票据被撤销、媒体实际停流，再以新票据开新流；无鉴权模式仍须另行停推，不能将手动停推视为业务撤权成功。核对新场次映射、新订阅与旧代次隔离 |
 
 **职责边界**　LiveMesh 管理 `room_id`、`live_id`、业务权限和不透明媒体引用。StreamRelay 管理流键、流代次、媒体连接和节点容量。适配器负责关联，业务侧不依赖媒体节点拓扑或内部流键格式。只有地址时，验收范围限于媒体互通，不用地址签发伪造就绪确认。
 
-**另行立项**　真实媒体鉴权、可信流状态通知、撤权和主动停流均未提供。支持后另测无权访问、旧凭据失效、旧场迟到通知和实际停流。LiveMesh C4 连麦还需外部 RTC 能力，StreamRelay M1 至 M3 不含 RTC、混流或转码。
+**媒体鉴权与撤权（已于 2026-12-25 验收）**　可选 `--control-port` / `--control-token` 回环控制接口、不透明票据登记与撤销、真实流状态查询、RTMP/HTTP-FLV/HLS 入口鉴权和按票据断流已实现并完成边界测试、回归及 VLC 鉴权 HLS 互通验证；见[验证记录](docs/media-access-control-verification.md)和[现行规格](openspec/specs/media-access-control/spec.md)。旧场迟到通知由业务侧按 `live_id` 隔离。LiveMesh C4 连麦还需外部 RTC 能力，StreamRelay M1 至 M3 不含 RTC、混流或转码。
 
 ## 里程碑交付
 

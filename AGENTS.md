@@ -11,13 +11,13 @@
 
 ## 与 LiveMesh 协作
 
-**默认独立开发。** StreamRelay 是面向通用客户端的 Linux C++17 流媒体服务器。按本项目路线图独立构建和验收，M1 用 OBS 推流、VLC 和 flv.js 播放。不得要求安装 LiveMesh、启动 Go 控制面或接入其业务数据库。协作约定不代表已批准进入 M1。
+**默认独立开发。** StreamRelay 是面向通用客户端的 Linux C++17 流媒体服务器。按本项目路线图独立构建和验收，M1 的 OBS 推流、VLC 和 flv.js 播放已有独立验收记录。不得要求安装 LiveMesh、启动 Go 控制面或接入其业务数据库。后续扩展仍须按 Spec + TDD 单独确认范围。
 
 **联合使用时，StreamRelay 是可独立部署的上游媒体服务。** 服务端推拉流、缓存、订阅、分发、回源及媒体节点选择和容量管理归媒体侧。LiveMesh 只管理房间、场次、业务授权、麦位审批和互动。客户端直连媒体服务，业务后台通过适配器使用公开能力。禁止依赖下游的房间模型、内部 RPC、源代码或在线状态。
 
 - SFU、RTP/RTCP 服务端转发、混流和转码均属媒体服务职责。需要这些能力时可单独评估 StreamRelay 扩展或接入其他媒体服务。现有 M1 至 M3 范围保持不变，不在 LiveMesh 补建媒体服务器。
 
-- 首次联调候选为单主播单路直播。StreamRelay M1 实现后，OBS 通过 RTMP 推送 H.264/AAC，LiveMesh 提供对应的 HTTP-FLV 播放地址，兼容播放器直连 StreamRelay。验证首帧、断流与重新开播。HLS 和边缘回源分别按 M2、M3 推进。
+- 单主播单路直播已有独立验证与 LiveMesh 联调记录：客户端通过 RTMP 推送 H.264/AAC，经业务适配器获取接入信息后直连 StreamRelay 播放 HTTP-FLV。HLS 与无鉴权边缘回源已有 M2、M3 独立验收记录；媒体鉴权的补充回归、历史联调范围及验收记录见[验证记录](docs/media-access-control-verification.md)。不同模式的结果不得相互替代。
 - 流键由规范化的虚拟主机、应用名、流名组成，排除协议后缀、分片编号和临时鉴权参数。StreamRelay 管理重新发布和回源重建的流代次。LiveMesh 通过适配器关联场次与媒体引用。StreamRelay 无需识别业务房间或场次。断流不直接决定业务关播，旧流事件不得影响新场次。
 
 ### 跨项目变更
@@ -42,6 +42,7 @@
 | --- | --- | --- |
 | `src/main.cpp` | 启动、装配与停机 | 协议状态机和分发逻辑 |
 | `src/net/` | socket、Reactor、Buffer、定时器 | 理解流键、编码或协议命令 |
+| `src/access/` | 可选媒体鉴权票据存储、回环控制接口与流状态查询 | 协议状态机、业务房间或场次模型 |
 | `src/protocol/rtmp/` | 握手、分块、命令和媒体接入 | 管理观众列表或 GOP |
 | `src/media/` | MediaPacket、缓存、订阅、内存池及跳帧决策 | 直接操作 fd、解析 RTMP 或生成协议包 |
 | `src/protocol/flv/` | HTTP-FLV 封装、解封装和安全发送边界 | 决定回源重试或管理共享流状态 |
