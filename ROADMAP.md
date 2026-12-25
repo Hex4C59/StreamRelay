@@ -107,7 +107,20 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 **职责边界**　LiveMesh 管理 `room_id`、`live_id`、业务权限和不透明媒体引用。StreamRelay 管理流键、流代次、媒体连接和节点容量。适配器负责关联，业务侧不依赖媒体节点拓扑或内部流键格式。只有地址时，验收范围限于媒体互通，不用地址签发伪造就绪确认。
 
-**媒体鉴权与撤权（已于 2026-12-25 验收）**　可选 `--control-port` / `--control-token` 回环控制接口、不透明票据登记与撤销、真实流状态查询、RTMP/HTTP-FLV/HLS 入口鉴权和按票据断流已实现并完成边界测试、回归及 VLC 鉴权 HLS 互通验证；见[验证记录](docs/media-access-control-verification.md)和[现行规格](openspec/specs/media-access-control/spec.md)。旧场迟到通知由业务侧按 `live_id` 隔离。LiveMesh C4 连麦的真实 RTP/SFU 上游已有已验收变更 `add-rtp-sfu-forwarding`（最小转发，不含 ICE/DTLS/SRTP/SDP）；StreamRelay M1 至 M3 不含混流或转码。
+**媒体鉴权与撤权（已于 2026-12-25 验收）**　可选 `--control-port` / `--control-token` 回环控制接口、不透明票据登记与撤销、真实流状态查询、RTMP/HTTP-FLV/HLS 入口鉴权和按票据断流已实现并完成边界测试、回归及 VLC 鉴权 HLS 互通验证；见[验证记录](docs/media-access-control-verification.md)和[现行规格](openspec/specs/media-access-control/spec.md)。旧场迟到通知由业务侧按 `live_id` 隔离。可选的 [RTP/SFU 转发](openspec/specs/rtp-sfu-forwarding/spec.md)另行验收，不含 ICE/DTLS/SRTP/SDP、混流或转码。
+
+### RTC 后续计划与 LiveMesh C4 联调
+
+[已验收的最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)覆盖 UDP 票据绑定与同流键 RTP 原样转发。以下是待确认的媒体侧工作，编号引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)，不是 StreamRelay 的里程碑或验收结论。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
+
+| 对应阶段 | StreamRelay 侧计划与验证重点 |
+| --- | --- |
+| LiveMesh C4.0（优先） | 完善 UDP 端点索引、重复 HELLO、保活与空闲清理，区分端点超时和票据失效。验证同键发布冲突、登记与撤权并发、旧代次清理、多流多订阅及长时间运行；重复接入不重复扇出，单端清理不误停其他端 |
+| LiveMesh C4.1～C4.2 | 核对 PT 96/97、数据报上限和端点接入约定。以独立样本验证 RTP 原样转发，再与两个 Windows 客户端联调；包计数不能替代远端解码、首帧和声音证据 |
+| LiveMesh C4.3 | 约定 RTCP SR/RR、NACK、PLI 的反馈路径、重传责任和资源上限。验证弱网下反馈送到对应发布端，其他流不受影响 |
+| LiveMesh C4.4～C4.6 | 按流键和独立票据验证多发布流、多订阅端、单端撤权及批量清理。四端联调记录转发量、丢包、资源占用和恢复用时；不把 HTTP-FLV 容量结论套用到 RTC |
+
+麦位审批和凭据分发归 LiveMesh，编解码、四宫格、设备控制与本地混音归客户端。StreamRelay 不依赖下游用户、房间或席位模型。
 
 ## 里程碑交付
 
