@@ -1,9 +1,11 @@
 #include "server.hpp"
 
+#include "access/control.hpp"
 #include "fd.hpp"
 #include "worker.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -54,7 +56,8 @@ Fd bind_loopback(std::uint16_t port, std::uint16_t& bound_port, const char* labe
 }  // namespace
 
 void serve(const Options& options, SessionFactory factory, SessionFactory http_factory,
-           TickCallback on_tick) {
+           TickCallback on_tick, std::shared_ptr<access::GrantStore> grants,
+           access::StreamStateQuery stream_state) {
     prepare_diagnostics();
     sigset_t mask;
     sigemptyset(&mask);
@@ -84,17 +87,39 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
         watch(poller.get(), EPOLL_CTL_ADD, http_listener.get(), EPOLLIN, 3);
     }
 
+    std::shared_ptr<access::ControlServer> control_server;
+    if (options.control_port != 0) {
+        control_server = std::make_shared<access::ControlServer>(
+            access::ControlConfig{options.control_port, options.control_token},
+            grants, std::move(stream_state));
+        if (!control_server->started()) {
+            const std::string error = control_server->start_error();
+            control_server.reset();
+            throw std::runtime_error(error);
+        }
+    }
+
     Slots slots;
     Shutdown shutdown;
     std::vector<std::unique_ptr<Worker>> workers;
+    auto sweep_tick = [grants]() {
+        if (grants) {
+            (void)grants->sweep_expired();
+        }
+    };
     for (int i = 0; i < options.workers; ++i) {
         try {
+            TickCallback tick = i == 0 ? [on_tick, sweep_tick]() {
+                sweep_tick();
+                if (on_tick) on_tick();
+            } : TickCallback{};
             workers.push_back(std::make_unique<Worker>(
-                options, slots, shutdown, factory, http_factory, i == 0 ? on_tick : TickCallback{}));
+                options, slots, shutdown, factory, http_factory, std::move(tick)));
         } catch (const std::exception& error) {
             listener = Fd{};
             http_listener = Fd{};
             workers.clear();
+            control_server.reset();
             throw std::runtime_error("worker " + std::to_string(i) + ": " + error.what());
         }
     }
@@ -154,9 +179,6 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
                 shutdown.request();
                 listener = Fd{};
                 http_listener = Fd{};
-                for (auto& worker : workers) {
-                    worker->wake_for_stop();
-                }
                 std::fputs("DRAINING\n", stderr);
                 return;
             }

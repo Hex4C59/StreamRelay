@@ -15,6 +15,7 @@ public:
     std::optional<std::uint64_t> try_acquire(const StreamKey& key);
     bool release(const StreamKey& key, std::uint64_t generation);
     std::size_t active_count() const;
+    std::optional<std::uint64_t> active_generation(const StreamKey& key) const;
 
 private:
     mutable std::mutex mutex_;

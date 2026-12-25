@@ -1,0 +1,110 @@
+#pragma once
+
+#include "net/session.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace streamrelay::access {
+
+enum class Purpose : std::uint8_t {
+    kPublish = 0,
+    kWatch = 1,
+};
+
+struct StreamState {
+    bool publishing = false;
+    std::uint64_t generation = 0;
+    bool ready = false;
+    std::size_t subscribers = 0;
+};
+
+using StreamStateQuery = std::function<StreamState(const std::string& stream_key)>;
+
+// Extracts the `token` query parameter from an HTTP/RTMP path or target.
+// Returns an empty view when absent or malformed.
+std::string_view token_from_query(std::string_view target);
+
+// Decodes percent-escaped form/query values. Returns false on invalid escapes.
+bool percent_decode(std::string_view input, std::string& out);
+
+// Constant-time string equality for control tokens.
+bool constant_time_equal(std::string_view a, std::string_view b);
+
+// Thread-safe registry of short-lived opaque media tickets and the connections using them.
+class GrantStore {
+public:
+    struct Entry {
+        std::string stream_key;
+        Purpose purpose = Purpose::kWatch;
+        std::int64_t expires_at_ms = 0;
+        bool revoked = false;
+        std::vector<std::pair<std::uint64_t, AsyncPostTaskFn>> connections;
+    };
+
+    bool register_grant(std::string_view token, std::string_view stream_key, Purpose purpose,
+                        std::int64_t expires_at_ms);
+    bool verify(std::string_view token, std::string_view stream_key, Purpose purpose);
+    // Validate and register under the same lock as revoke/expiry, before admitting media.
+    [[nodiscard]] bool authorize(std::string_view token, std::string_view stream_key,
+                                 Purpose purpose, const SessionContext& ctx);
+    void detach(std::string_view token, std::uint64_t connection_id);
+    std::size_t revoke(std::string_view token);
+    std::size_t sweep_expired();
+    std::size_t size() const;
+
+private:
+    static std::uint64_t hash_token(std::string_view token);
+    static std::int64_t now_ms();
+
+    // Returns the number of connections closed by the revocation/expiration.
+    static std::size_t close_connections_locked(Entry& entry, std::string_view reason);
+
+    mutable std::mutex mutex_;
+    std::unordered_map<std::uint64_t, Entry> entries_;
+};
+
+struct ControlConfig {
+    std::uint16_t port = 0;
+    std::string token;
+};
+
+// Loopback-only HTTP control endpoint. Runs on its own thread until stop() or destruction.
+class ControlServer {
+public:
+    ControlServer(ControlConfig config, std::shared_ptr<GrantStore> grants,
+                  StreamStateQuery query);
+    ~ControlServer();
+
+    ControlServer(const ControlServer&) = delete;
+    ControlServer& operator=(const ControlServer&) = delete;
+
+    void stop();
+    bool started() const { return started_.load(std::memory_order_acquire); }
+    const std::string& start_error() const { return start_error_; }
+
+private:
+    bool bind_listener();
+    void loop();
+    void handle_client(int fd);
+
+    ControlConfig config_;
+    std::shared_ptr<GrantStore> grants_;
+    StreamStateQuery query_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> started_{false};
+    std::string start_error_;
+    int listener_fd_ = -1;
+    std::thread thread_;
+};
+
+}  // namespace streamrelay::access

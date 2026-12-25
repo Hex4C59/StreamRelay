@@ -9,8 +9,8 @@ GopCache::GopCache(GopCacheConfig config) : config_(config) {}
 
 void GopCache::reset() {
     last_sequence_ = 0;
-    has_last_dts_ = false;
-    last_dts_ms_ = 0;
+    has_last_video_dts_ = false;
+    last_video_dts_ms_ = 0;
     metadata_.reset();
     video_config_.reset();
     audio_config_.reset();
@@ -105,16 +105,19 @@ PushResult GopCache::push(MediaPacket packet) {
         return res;
     }
 
-    // Media frame: detect timeline discontinuity (DTS rollback or large forward gap).
-    if (has_last_dts_) {
-        if (packet.dts_ms < last_dts_ms_ ||
-            (packet.dts_ms - last_dts_ms_) > config_.max_timestamp_gap_ms) {
-            invalidate_gops();
-            invalidated = true;
+    // Video media frame: detect video timeline discontinuity. Audio packets may
+    // lead video briefly and must not invalidate the current video GOP.
+    if (packet.track == Track::kVideo) {
+        if (has_last_video_dts_) {
+            if (packet.dts_ms < last_video_dts_ms_ ||
+                (packet.dts_ms - last_video_dts_ms_) > config_.max_timestamp_gap_ms) {
+                invalidate_gops();
+                invalidated = true;
+            }
         }
+        has_last_video_dts_ = true;
+        last_video_dts_ms_ = packet.dts_ms;
     }
-    has_last_dts_ = true;
-    last_dts_ms_ = packet.dts_ms;
 
     if (packet.track == Track::kVideo && packet.is_idr) {
         if (current_gop_.has_idr && !current_gop_.packets.empty()) {

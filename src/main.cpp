@@ -1,3 +1,4 @@
+#include "access/control.hpp"
 #include "cluster/edge_relay.hpp"
 #include "cluster/http_flv_upstream.hpp"
 #include "media/stream_hub.hpp"
@@ -14,6 +15,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -31,6 +33,8 @@ struct CliConfig {
     streamrelay::Options options;
     streamrelay::cluster::OriginEndpoint origin;
     streamrelay::cluster::EdgeRelayConfig relay_config;
+    bool has_control_port = false;
+    bool has_control_token = false;
 };
 
 int parse_int_in_range(std::string_view text, int minimum, int maximum, const std::string& key) {
@@ -69,7 +73,8 @@ CliConfig parse_cli(int argc, char** argv) {
         }
         if (key != "--role" && key != "--origin" && key != "--origin-grace-ms" &&
             key != "--origin-max-concurrent" && key != "--port" && key != "--http-port" &&
-            key != "--workers" && key != "--idle-timeout-ms" && key != "--write-timeout-ms") {
+            key != "--workers" && key != "--idle-timeout-ms" && key != "--write-timeout-ms" &&
+            key != "--control-port" && key != "--control-token") {
             throw std::invalid_argument("unknown option " + key);
         }
         if (++i == argc) {
@@ -110,7 +115,29 @@ CliConfig parse_cli(int argc, char** argv) {
             cfg.options.idle_timeout_ms = parse_int_in_range(text, 1, 3600000, key);
         } else if (key == "--write-timeout-ms") {
             cfg.options.write_timeout_ms = parse_int_in_range(text, 1, 3600000, key);
+        } else if (key == "--control-port") {
+            cfg.has_control_port = true;
+            cfg.options.control_port =
+                static_cast<std::uint16_t>(parse_int_in_range(text, 1, 65535, key));
+        } else if (key == "--control-token") {
+            cfg.has_control_token = true;
+            cfg.options.control_token = std::string(text);
         }
+    }
+
+    if (const char* env_token = std::getenv("STREAMRELAY_CONTROL_TOKEN");
+        env_token != nullptr && env_token[0] != '\0') {
+        if (cfg.has_control_token && cfg.options.control_token != env_token) {
+            throw std::invalid_argument("conflicting control token");
+        }
+        cfg.options.control_token = env_token;
+        cfg.has_control_token = true;
+    }
+    if (cfg.has_control_port != cfg.has_control_token) {
+        throw std::invalid_argument("--control-port and --control-token must be provided together");
+    }
+    if (cfg.has_control_token && cfg.options.control_token.empty()) {
+        throw std::invalid_argument("empty control token");
     }
 
     if (!has_rtmp_flag && !has_role_flag) {
@@ -143,6 +170,10 @@ int main(int argc, char** argv) {
         auto cfg = parse_cli(argc, argv);
         auto hub = std::make_shared<streamrelay::media::StreamHub>();
         auto hls = std::make_shared<streamrelay::hls::HlsManager>();
+        std::shared_ptr<streamrelay::access::GrantStore> grants;
+        if (cfg.has_control_port) {
+            grants = std::make_shared<streamrelay::access::GrantStore>();
+        }
 
         if (cfg.role == ServerRole::kEdge) {
             auto upstream = std::make_shared<streamrelay::cluster::TcpHttpFlvUpstream>(cfg.origin);
@@ -169,8 +200,8 @@ int main(int argc, char** argv) {
             streamrelay::serve(
                 cfg.options, {},
                 streamrelay::flv::make_http_flv_session_factory(
-                    hub, std::chrono::milliseconds(5000), {}, hls, std::move(hooks)),
-                std::move(on_tick));
+                    hub, std::chrono::milliseconds(5000), {}, hls, std::move(hooks), grants),
+                std::move(on_tick), grants, {});
             relay->shutdown();
             return 0;
         }
@@ -209,13 +240,34 @@ int main(int argc, char** argv) {
 
         auto on_tick = [hub]() { (void)hub->sweep_expired_waiters(); };
 
+        streamrelay::access::StreamStateQuery stream_state;
+        if (grants) {
+            stream_state = [hub, registry](const std::string& key_str) {
+                streamrelay::access::StreamState state;
+                state.ready = hub->is_stream_ready(key_str);
+                state.subscribers = hub->subscriber_count(key_str);
+                std::string normalized = key_str;
+                const auto slash1 = normalized.find('/');
+                if (slash1 == std::string::npos) return state;
+                const auto slash2 = normalized.find('/', slash1 + 1);
+                if (slash2 == std::string::npos) return state;
+                const streamrelay::rtmp::StreamKey key{normalized.substr(0, slash1),
+                                                       normalized.substr(slash1 + 1, slash2 - slash1 - 1),
+                                                       normalized.substr(slash2 + 1)};
+                const auto gen = registry->active_generation(key);
+                state.publishing = gen.has_value();
+                state.generation = gen.value_or(0);
+                return state;
+            };
+        }
+
         streamrelay::serve(
             cfg.options,
             streamrelay::rtmp::make_rtmp_session_factory(registry, std::move(media_observer),
-                                                         std::move(lifecycle_observer)),
+                                                         std::move(lifecycle_observer), grants),
             streamrelay::flv::make_http_flv_session_factory(
-                hub, std::chrono::milliseconds(5000), {}, hls),
-            std::move(on_tick));
+                hub, std::chrono::milliseconds(5000), {}, hls, {}, grants),
+            std::move(on_tick), grants, std::move(stream_state));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "START_FAILED " << error.what() << '\n';

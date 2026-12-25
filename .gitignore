@@ -18,3 +18,4 @@
 *.gcda
 *.gcno
 *.log
+__pycache__/

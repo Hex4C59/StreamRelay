@@ -39,10 +39,12 @@ std::uint32_t read_be32(const char* ptr) {
 }  // namespace
 
 RtmpSession::RtmpSession(PublishRegistry& registry, MediaObserver observer,
-                         PublishLifecycleObserver lifecycle_observer)
+                         PublishLifecycleObserver lifecycle_observer,
+                         std::shared_ptr<streamrelay::access::GrantStore> grants)
     : registry_(registry),
       observer_(std::move(observer)),
-      lifecycle_observer_(std::move(lifecycle_observer)) {}
+      lifecycle_observer_(std::move(lifecycle_observer)),
+      grants_(std::move(grants)) {}
 
 RtmpSession::~RtmpSession() {
     release_publish();
@@ -53,6 +55,10 @@ void RtmpSession::release_publish() {
         return;
     }
     publishing_ = false;
+    if (grants_ && !publish_token_.empty()) {
+        grants_->detach(publish_token_, ctx_.connection_id);
+        publish_token_.clear();
+    }
     registry_.release(stream_key_, generation_);
     if (lifecycle_observer_) {
         lifecycle_observer_(stream_key_, generation_, false);
@@ -386,8 +392,22 @@ bool RtmpSession::handle_publish(const RtmpMessage& msg, const std::vector<Amf0V
         return true;
     }
 
+    std::string_view token;
+    if (grants_) {
+        token = streamrelay::access::token_from_query(args[3].string);
+        if (!grants_->authorize(token, normalized->to_string(), access::Purpose::kPublish, ctx_)) {
+            std::fprintf(stderr, "RTMP_REJECT unauthorized key=%s\n",
+                         normalized->to_string().c_str());
+            send_status(stream_id_, "error", "NetStream.Publish.Unauthorized",
+                        "Invalid publish token", sink);
+            state_ = State::kClosed;
+            return true;
+        }
+    }
+
     const auto gen = registry_.try_acquire(*normalized);
     if (!gen) {
+        if (grants_) grants_->detach(token, ctx_.connection_id);
         std::fprintf(stderr, "RTMP_REJECT duplicate_publisher key=%s\n",
                      normalized->to_string().c_str());
         send_status(stream_id_, "error", "NetStream.Publish.BadName",
@@ -400,6 +420,7 @@ bool RtmpSession::handle_publish(const RtmpMessage& msg, const std::vector<Amf0V
     generation_ = *gen;
     publishing_ = true;
     state_ = State::kPublishing;
+    if (grants_) publish_token_.assign(token);
     if (lifecycle_observer_) {
         lifecycle_observer_(stream_key_, generation_, true);
     }
@@ -413,10 +434,11 @@ bool RtmpSession::handle_publish(const RtmpMessage& msg, const std::vector<Amf0V
 
 SessionFactory make_rtmp_session_factory(std::shared_ptr<PublishRegistry> registry,
                                          MediaObserver observer,
-                                         PublishLifecycleObserver lifecycle_observer) {
+                                         PublishLifecycleObserver lifecycle_observer,
+                                         std::shared_ptr<streamrelay::access::GrantStore> grants) {
     return [registry = std::move(registry), observer = std::move(observer),
-            lifecycle_observer = std::move(lifecycle_observer)] {
-        return std::make_unique<RtmpSession>(*registry, observer, lifecycle_observer);
+            lifecycle_observer = std::move(lifecycle_observer), grants = std::move(grants)] {
+        return std::make_unique<RtmpSession>(*registry, observer, lifecycle_observer, grants);
     };
 }
 

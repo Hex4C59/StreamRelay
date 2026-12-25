@@ -2,6 +2,7 @@
 
 #include "chunk.hpp"
 #include "handshake.hpp"
+#include "access/control.hpp"
 #include "net/session.hpp"
 #include "registry.hpp"
 #include "stream_key.hpp"
@@ -30,10 +31,12 @@ using PublishLifecycleObserver =
 class RtmpSession final : public Session {
 public:
     explicit RtmpSession(PublishRegistry& registry, MediaObserver observer = {},
-                         PublishLifecycleObserver lifecycle_observer = {});
+                         PublishLifecycleObserver lifecycle_observer = {},
+                         std::shared_ptr<streamrelay::access::GrantStore> grants = {});
     ~RtmpSession() override;
 
     SessionAction on_data(std::string_view data, ConnectionSink& sink) override;
+    void on_open(const SessionContext& ctx) override { ctx_ = ctx; }
     void on_close() override;
 
     const IngestStats& stats() const { return stats_; }
@@ -77,6 +80,9 @@ private:
 
     std::string tc_url_;
     std::string app_;
+    std::string publish_token_;
+    std::shared_ptr<streamrelay::access::GrantStore> grants_;
+    SessionContext ctx_;
     std::uint32_t stream_id_ = 0;
     bool publishing_ = false;
     StreamKey stream_key_;
@@ -86,6 +92,7 @@ private:
 
 SessionFactory make_rtmp_session_factory(std::shared_ptr<PublishRegistry> registry,
                                          MediaObserver observer = {},
-                                         PublishLifecycleObserver lifecycle_observer = {});
+                                         PublishLifecycleObserver lifecycle_observer = {},
+                                         std::shared_ptr<streamrelay::access::GrantStore> grants = {});
 
 }  // namespace streamrelay::rtmp

@@ -1,10 +1,12 @@
 #pragma once
 
+#include "access/control.hpp"
 #include "session.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace streamrelay {
@@ -19,11 +21,15 @@ struct Options {
     int write_timeout_ms = 5000;
     std::size_t http_output_limit = 2 * 1024 * 1024;
     std::string ready_scheme = "tcp";
+    std::uint16_t control_port = 0;
+    std::string control_token;
 };
 
 using TickCallback = std::function<void()>;
 
 void serve(const Options& options, SessionFactory factory = make_echo_session_factory(),
-           SessionFactory http_factory = {}, TickCallback on_tick = {});
+           SessionFactory http_factory = {}, TickCallback on_tick = {},
+           std::shared_ptr<access::GrantStore> grants = {},
+           access::StreamStateQuery stream_state = {});
 
 }  // namespace streamrelay

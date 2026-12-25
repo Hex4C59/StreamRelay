@@ -475,8 +475,22 @@ TEST(MediaStreamHub, AC10ConfigSwitchDiscontinuityRepublishAndOldGenIsolation) {
     cache.push(pkt);
     ASSERT_TRUE(cache.is_ready());
 
+    // 1b. Audio running ahead of video must not invalidate the current video GOP.
+    const auto a_cfg = make_aac_seq_header_48k_stereo();
+    const auto a_raw = make_aac_raw_frame();
+    ASSERT_EQ(demuxer.demux_audio(0, 1, a_cfg.data(), a_cfg.size(), pkt), DemuxStatus::kOk);
+    cache.push(pkt);
+    for (std::uint32_t ats = 100; ats <= 600; ats += 20) {
+        ASSERT_EQ(demuxer.demux_audio(ats, 1, a_raw.data(), a_raw.size(), pkt), DemuxStatus::kOk);
+        EXPECT_FALSE(cache.push(pkt).cache_invalidated);
+    }
+    EXPECT_TRUE(cache.is_ready());
+    ASSERT_EQ(demuxer.demux_video(210, 1, pframe.data(), pframe.size(), pkt), DemuxStatus::kOk);
+    EXPECT_FALSE(cache.push(pkt).cache_invalidated);
+    EXPECT_TRUE(cache.is_ready());
+
     // 2. Timeline rollback invalidates GOP cache
-    ASSERT_EQ(demuxer.demux_video(150, 1, pframe.data(), pframe.size(), pkt), DemuxStatus::kOk);
+    ASSERT_EQ(demuxer.demux_video(190, 1, pframe.data(), pframe.size(), pkt), DemuxStatus::kOk);
     const auto rb_res = cache.push(pkt);
     EXPECT_TRUE(rb_res.cache_invalidated);
     EXPECT_FALSE(cache.is_ready());

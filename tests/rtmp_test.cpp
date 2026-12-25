@@ -80,7 +80,6 @@ TEST(RtmpHandshake, AC01ByteByByteAndMerged) {
     {
         Handshake hs;
         std::string resp;
-        std::size_t consumed = 0;
         std::string full;
         full.push_back(static_cast<char>(kRtmpVersion));
         full.append(c1);
@@ -415,6 +414,63 @@ TEST(RtmpSession, AC07AC08AC09SignalingMediaAndOutOfOrderRejection) {
                                                            Amf0Value::make_null()}),
                                   bad_sink),
               SessionAction::kClose);
+}
+
+void prepare_publish(RtmpSession& session, MemorySink& sink) {
+    do_handshake(session, sink);
+    ASSERT_EQ(session.on_data(make_command_wire(3, 0, {
+        Amf0Value::make_string("connect"), Amf0Value::make_number(1),
+        Amf0Value::make_object({{"app", Amf0Value::make_string("live")},
+                                {"tcUrl", Amf0Value::make_string("rtmp://127.0.0.1/live")}})}), sink),
+        SessionAction::kContinue);
+    ASSERT_EQ(session.on_data(make_command_wire(3, 0, {
+        Amf0Value::make_string("createStream"), Amf0Value::make_number(2), Amf0Value::make_null()}), sink),
+        SessionAction::kContinue);
+    sink.bytes.clear();
+}
+
+TEST(RtmpSession, AccessAC05RejectsUntrackedPublisher) {
+    PublishRegistry registry;
+    auto grants = std::make_shared<access::GrantStore>();
+    ASSERT_TRUE(grants->register_grant("publish", "__defaultVhost__/live/demo",
+                                       access::Purpose::kPublish, INT64_MAX));
+    RtmpSession session(registry, {}, {}, grants);
+    MemorySink sink;
+    prepare_publish(session, sink);
+    EXPECT_EQ(session.on_data(make_command_wire(8, 1, {
+        Amf0Value::make_string("publish"), Amf0Value::make_number(3), Amf0Value::make_null(),
+        Amf0Value::make_string("demo?token=publish"), Amf0Value::make_string("live")}), sink),
+        SessionAction::kClose);
+    EXPECT_NE(sink.bytes.find("NetStream.Publish.Unauthorized"), std::string::npos);
+    EXPECT_FALSE(session.publishing());
+    EXPECT_EQ(registry.active_count(), 0U);
+}
+
+TEST(RtmpSession, AccessAC05DuplicatePublisherDetachesOnlyRejectedConnection) {
+    PublishRegistry registry;
+    auto grants = std::make_shared<access::GrantStore>();
+    const auto key = "__defaultVhost__/live/demo";
+    ASSERT_TRUE(grants->register_grant("publish", key, access::Purpose::kPublish, INT64_MAX));
+    RtmpSession first(registry, {}, {}, grants), duplicate(registry, {}, {}, grants);
+    std::vector<std::uint64_t> closed;
+    auto context = [&](std::uint64_t id) {
+        return SessionContext{id, {}, [&, id](AsyncTaskFn) { closed.push_back(id); return true; }, {}};
+    };
+    first.on_open(context(1));
+    duplicate.on_open(context(2));
+    MemorySink first_sink, duplicate_sink;
+    prepare_publish(first, first_sink);
+    prepare_publish(duplicate, duplicate_sink);
+    const auto publish = make_command_wire(8, 1, {
+        Amf0Value::make_string("publish"), Amf0Value::make_number(3), Amf0Value::make_null(),
+        Amf0Value::make_string("demo?token=publish"), Amf0Value::make_string("live")});
+    ASSERT_EQ(first.on_data(publish, first_sink), SessionAction::kContinue);
+    ASSERT_TRUE(first.publishing());
+    EXPECT_EQ(duplicate.on_data(publish, duplicate_sink), SessionAction::kClose);
+    EXPECT_NE(duplicate_sink.bytes.find("NetStream.Publish.BadName"), std::string::npos);
+    EXPECT_EQ(registry.active_count(), 1U);
+    EXPECT_EQ(grants->revoke("publish"), 1U);
+    EXPECT_EQ(closed, std::vector<std::uint64_t>{1});
 }
 
 TEST(RtmpRegistry, AC11AC12AC13ConflictRepublishOldGenerationAndConcurrency) {

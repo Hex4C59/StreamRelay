@@ -79,8 +79,8 @@ private:
 
     GopCacheConfig config_;
     std::uint64_t last_sequence_ = 0;
-    bool has_last_dts_ = false;
-    std::int64_t last_dts_ms_ = 0;
+    bool has_last_video_dts_ = false;
+    std::int64_t last_video_dts_ms_ = 0;
 
     std::optional<MediaPacket> metadata_;
     std::optional<MediaPacket> video_config_;

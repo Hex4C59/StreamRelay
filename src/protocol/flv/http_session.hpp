@@ -3,6 +3,7 @@
 #include "media/slow_reader.hpp"
 #include "media/stream_hub.hpp"
 #include "net/session.hpp"
+#include "access/control.hpp"
 #include "protocol/hls/hls_manager.hpp"
 
 #include <atomic>
@@ -55,7 +56,8 @@ public:
                             std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
                             media::SlowReaderConfig slow_reader_config = {},
                             std::shared_ptr<hls::HlsManager> hls = nullptr,
-                            EdgeRelayHooks relay_hooks = {});
+                            EdgeRelayHooks relay_hooks = {},
+                            std::shared_ptr<streamrelay::access::GrantStore> grants = {});
     ~HttpFlvSession() override;
 
     void on_open(const SessionContext& ctx) override;
@@ -66,6 +68,7 @@ public:
 private:
     void unsubscribe_if_needed();
     void release_relay_if_needed();
+    bool authorize(std::string_view target, std::string_view stream_key, ConnectionSink& sink);
     SessionAction handle_hls_playlist(const HttpRequest& req, std::string_view path_only,
                                       ConnectionSink& sink);
     SessionAction handle_hls_segment(const HttpRequest& req, std::string_view path_only,
@@ -76,6 +79,7 @@ private:
     media::SlowReaderConfig slow_reader_config_;
     std::shared_ptr<hls::HlsManager> hls_;
     EdgeRelayHooks relay_hooks_;
+    std::shared_ptr<streamrelay::access::GrantStore> grants_;
     SessionContext ctx_;
     HttpRequestParser parser_;
 
@@ -85,6 +89,7 @@ private:
     std::atomic<bool> relay_acquired_{false};
     bool header_received_ = false;
     std::string stream_key_;
+    std::string watch_token_;
     std::uint64_t subscriber_id_ = 0;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
@@ -94,6 +99,7 @@ SessionFactory make_http_flv_session_factory(
     std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000),
     media::SlowReaderConfig slow_reader_config = {},
     std::shared_ptr<hls::HlsManager> hls = nullptr,
-    EdgeRelayHooks relay_hooks = {});
+    EdgeRelayHooks relay_hooks = {},
+    std::shared_ptr<streamrelay::access::GrantStore> grants = {});
 
 }  // namespace streamrelay::flv

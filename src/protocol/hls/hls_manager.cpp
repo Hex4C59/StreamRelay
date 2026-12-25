@@ -230,7 +230,8 @@ void HlsManager::process_packet_locked(StreamState& state, const media::MediaPac
 }
 
 std::optional<std::string> HlsManager::get_playlist(const std::string& stream_key,
-                                                    std::string_view segment_prefix) const {
+                                                    std::string_view segment_prefix,
+                                                    std::string_view segment_suffix) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = streams_.find(stream_key);
     if (it == streams_.end() || it->second.window.empty()) {
@@ -266,7 +267,9 @@ std::optional<std::string> HlsManager::get_playlist(const std::string& stream_ke
         m3u8.append(line, static_cast<std::size_t>(n));
         m3u8.append(segment_prefix.data(), segment_prefix.size());
         m3u8.append(std::to_string(seg.sequence));
-        m3u8.append(".ts\n");
+        m3u8.append(".ts");
+        m3u8.append(segment_suffix.data(), segment_suffix.size());
+        m3u8.append("\n");
     }
     return m3u8;
 }

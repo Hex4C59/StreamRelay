@@ -271,6 +271,32 @@ TEST(FlvHttpParser, AC03AC04SegmentedParsingStreamKeyAndErrorRejection) {
     EXPECT_EQ(big_parser.feed(huge, req), HttpParseStatus::kError);
 }
 
+TEST(FlvHttpSession, AccessAC04RejectsUntrackedViewerBeforeRelay) {
+    auto grants = std::make_shared<access::GrantStore>();
+    const auto key = "__defaultVhost__/live/demo";
+    ASSERT_TRUE(grants->register_grant("watch", key, access::Purpose::kWatch, INT64_MAX));
+    auto hub = std::make_shared<StreamHub>();
+    ASSERT_TRUE(hub->on_publish_start(key, 1));
+    int relay_calls = 0;
+    EdgeRelayHooks hooks;
+    hooks.acquire_flv = [&](const std::string&) { ++relay_calls; return true; };
+    hooks.touch_hls = hooks.acquire_flv;
+    for (const auto* path : {"demo.flv", "demo.m3u8", "demo/1.ts"}) {
+        SCOPED_TRACE(path);
+        HttpFlvSession session(hub, std::chrono::seconds(5), {}, {}, hooks, grants);
+        SessionContext ctx;
+        ctx.connection_id = 1;  // No usable close task: the connection cannot be revoked.
+        session.on_open(ctx);
+        MemorySink sink;
+        const auto request = std::string("GET /live/") + path +
+            "?token=watch HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        EXPECT_EQ(session.on_data(request, sink), SessionAction::kClose);
+        EXPECT_EQ(sink.snapshot().find("HTTP/1.1 403 Forbidden"), 0U);
+        EXPECT_EQ(hub->subscriber_count(key), 0U);
+        EXPECT_EQ(relay_calls, 0);
+    }
+}
+
 TEST(FlvHttpSession, AC04Options404AndBadMethod) {
     auto hub = std::make_shared<StreamHub>();
 

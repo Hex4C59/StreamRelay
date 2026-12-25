@@ -27,4 +27,13 @@ std::size_t PublishRegistry::active_count() const {
     return active_.size();
 }
 
+std::optional<std::uint64_t> PublishRegistry::active_generation(const StreamKey& key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = active_.find(key);
+    if (it == active_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
 }  // namespace streamrelay::rtmp

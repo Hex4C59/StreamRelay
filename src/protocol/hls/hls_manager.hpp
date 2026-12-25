@@ -61,7 +61,8 @@ public:
     // Renders the latest published M3U8 playlist snapshot for `stream_key`.
     // `segment_prefix` is prepended to "<seq>.ts" (e.g. "demo/" for /live/demo.m3u8, "" for /live/demo/index.m3u8).
     std::optional<std::string> get_playlist(const std::string& stream_key,
-                                            std::string_view segment_prefix = {}) const;
+                                            std::string_view segment_prefix = {},
+                                            std::string_view segment_suffix = {}) const;
 
     // Returns an immutable shared_ptr to the published TS segment if present in window or grace pool.
     std::shared_ptr<const std::vector<std::uint8_t>> get_segment(const std::string& stream_key,

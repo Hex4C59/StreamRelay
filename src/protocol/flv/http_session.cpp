@@ -163,12 +163,14 @@ HttpFlvSession::HttpFlvSession(std::shared_ptr<media::StreamHub> hub,
                                std::chrono::milliseconds wait_timeout,
                                media::SlowReaderConfig slow_reader_config,
                                std::shared_ptr<hls::HlsManager> hls,
-                               EdgeRelayHooks relay_hooks)
+                               EdgeRelayHooks relay_hooks,
+                               std::shared_ptr<streamrelay::access::GrantStore> grants)
     : hub_(std::move(hub)),
       wait_timeout_(wait_timeout),
       slow_reader_config_(slow_reader_config),
       hls_(std::move(hls)),
-      relay_hooks_(std::move(relay_hooks)) {}
+      relay_hooks_(std::move(relay_hooks)),
+      grants_(std::move(grants)) {}
 
 HttpFlvSession::~HttpFlvSession() {
     on_close();
@@ -197,6 +199,22 @@ void HttpFlvSession::on_close() {
     alive_->store(false, std::memory_order_release);
     unsubscribe_if_needed();
     release_relay_if_needed();
+    if (grants_ && !watch_token_.empty()) {
+        grants_->detach(watch_token_, ctx_.connection_id);
+        watch_token_.clear();
+    }
+}
+
+bool HttpFlvSession::authorize(std::string_view target, std::string_view stream_key,
+                               ConnectionSink& sink) {
+    if (!grants_) return true;
+    const auto token = access::token_from_query(target);
+    if (!grants_->authorize(token, stream_key, access::Purpose::kWatch, ctx_)) {
+        sink.send(build_http_simple_response(403, "Forbidden", "invalid watch token\n"));
+        return false;
+    }
+    watch_token_.assign(token);
+    return true;
 }
 
 SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
@@ -241,6 +259,9 @@ SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
         sink.send(build_http_simple_response(400, "Bad Request", "invalid stream path\n"));
         return SessionAction::kClose;
     }
+    if (!authorize(req.target, key, sink)) {
+        return SessionAction::kClose;
+    }
 
     if (!hls_) {
         sink.send(build_http_simple_response(404, "Not Found", "hls not enabled\n"));
@@ -252,7 +273,13 @@ SessionAction HttpFlvSession::handle_hls_playlist(const HttpRequest& req,
         return SessionAction::kClose;
     }
 
-    const auto playlist = hls_->get_playlist(key, segment_prefix);
+    std::string segment_suffix;
+    if (grants_) {
+        const std::string_view token = streamrelay::access::token_from_query(req.target);
+        segment_suffix = "?token=";
+        segment_suffix.append(token);
+    }
+    const auto playlist = hls_->get_playlist(key, segment_prefix, segment_suffix);
     if (!playlist.has_value()) {
         if (relay_hooks_.is_pulling && relay_hooks_.is_pulling(key)) {
             const std::string body = "playlist warming up\n";
@@ -321,6 +348,9 @@ SessionAction HttpFlvSession::handle_hls_segment(const HttpRequest& req,
     std::string key;
     if (!normalize_http_stream_key(req.host, stream_target, key)) {
         sink.send(build_http_simple_response(400, "Bad Request", "invalid stream path\n"));
+        return SessionAction::kClose;
+    }
+    if (!authorize(req.target, key, sink)) {
         return SessionAction::kClose;
     }
 
@@ -415,6 +445,10 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
         return SessionAction::kClose;
     }
     stream_key_ = key;
+    if (!authorize(req.target, key, sink)) {
+        stream_key_.clear();
+        return SessionAction::kClose;
+    }
 
     if (relay_hooks_.acquire_flv) {
         if (!relay_hooks_.acquire_flv(stream_key_)) {
@@ -608,11 +642,12 @@ SessionFactory make_http_flv_session_factory(std::shared_ptr<media::StreamHub> h
                                              std::chrono::milliseconds wait_timeout,
                                              media::SlowReaderConfig slow_reader_config,
                                              std::shared_ptr<hls::HlsManager> hls,
-                                             EdgeRelayHooks relay_hooks) {
+                                             EdgeRelayHooks relay_hooks,
+                                             std::shared_ptr<streamrelay::access::GrantStore> grants) {
     return [hub = std::move(hub), wait_timeout, slow_reader_config, hls = std::move(hls),
-            relay_hooks = std::move(relay_hooks)] {
+            relay_hooks = std::move(relay_hooks), grants = std::move(grants)] {
         return std::make_unique<HttpFlvSession>(hub, wait_timeout, slow_reader_config, hls,
-                                                relay_hooks);
+                                                relay_hooks, grants);
     };
 }
 
