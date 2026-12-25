@@ -20,6 +20,8 @@ enum class Purpose : std::uint8_t {
     kPublish = 0,
     kWatch = 1,
     kRelay = 2,
+    kRtcPublish = 3,
+    kRtcListen = 4,
 };
 
 struct StreamState {
@@ -29,7 +31,17 @@ struct StreamState {
     std::size_t subscribers = 0;
 };
 
+struct RtcSessionState {
+    std::size_t publishers = 0;
+    std::size_t subscribers = 0;
+    bool receiving = false;
+    std::uint64_t generation = 0;
+    std::uint64_t rtp_packets = 0;
+    std::uint64_t dropped = 0;
+};
+
 using StreamStateQuery = std::function<StreamState(const std::string& stream_key)>;
+using RtcSessionStateQuery = std::function<RtcSessionState(const std::string& stream_key)>;
 
 // Extracts the `token` query parameter from an HTTP/RTMP path or target.
 // Returns an empty view when absent or malformed.
@@ -83,7 +95,7 @@ struct ControlConfig {
 class ControlServer {
 public:
     ControlServer(ControlConfig config, std::shared_ptr<GrantStore> grants,
-                  StreamStateQuery query);
+                  StreamStateQuery query, RtcSessionStateQuery rtc_query = {});
     ~ControlServer();
 
     ControlServer(const ControlServer&) = delete;
@@ -101,6 +113,7 @@ private:
     ControlConfig config_;
     std::shared_ptr<GrantStore> grants_;
     StreamStateQuery query_;
+    RtcSessionStateQuery rtc_query_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> started_{false};
     std::string start_error_;

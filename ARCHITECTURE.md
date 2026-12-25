@@ -67,8 +67,8 @@
 StreamRelay 可以直接服务 OBS 和兼容播放器。接入 LiveMesh 等业务应用时，客户端仍然直连媒体服务。业务应用持有场次、用户权限与媒体引用，StreamRelay 持有媒体连接、流键、代次、订阅和回源状态。媒体节点选择与容量分配留在媒体服务侧。
 
 - **媒体接入**　对外公开推拉流协议、地址规则及实际支持的操作。业务应用可自行适配。内部线程、缓存、节点拓扑和转发表不进入业务接口。
-- **权限和状态**　业务应用决定是否允许用户发布或观看。开启 `--control-port` / `--control-token` 后，媒体侧通过回环控制接口登记不透明票据，在 RTMP 发布、HTTP-FLV 与 HLS 入口验证凭据并执行撤销断流；`GET /control/v1/streams` 返回 Publishing/代次/真实就绪（视频配置与 IDR）/订阅者数。票据用途分为 `publish`（RTMP 推流）、`watch`（观众 FLV/HLS 播放）与 `relay`（Edge 以 `X-Relay-Token` 回源 HTTP-FLV），三种用途不可混用。未配置控制参数时保持无鉴权模式；发出地址不等于完成鉴权、流已就绪或撤权成功。流中断也不能替业务应用决定关播。
-- **范围**　M1 至 M3 聚焦单路直播分发。若需服务端 RTC 转发、混流或转码，单独评估媒体服务扩展或使用其他独立服务。无需绑定特定业务项目。
+- **权限和状态**　业务应用决定是否允许用户发布或观看。开启 `--control-port` / `--control-token` 后，媒体侧通过回环控制接口登记不透明票据，在 RTMP 发布、HTTP-FLV 与 HLS 入口验证凭据并执行撤销断流；`GET /control/v1/streams` 返回 Publishing/代次/真实就绪（视频配置与 IDR）/订阅者数。票据用途分为 `publish`（RTMP 推流）、`watch`（观众 FLV/HLS 播放）、`relay`（Edge 以 `X-Relay-Token` 回源 HTTP-FLV）与可选 RTC 的 `rtc_publish` / `rtc_listen`（UDP `HELLO` 绑定），五种用途不可混用。未配置控制参数时保持无鉴权模式；发出地址不等于完成鉴权、流已就绪或撤权成功。流中断也不能替业务应用决定关播。
+- **范围**　M1 至 M3 聚焦单路直播分发。可选 `--rtc-port` 提供最小 RTP/SFU（`HELLO` 票据绑定 + RFC 3550 原样扇出），不含 ICE/DTLS/SRTP/SDP、混流或转码；需要完整 WebRTC 网关时另选独立服务。无需绑定特定业务项目。
 
 ## 开发参考
 

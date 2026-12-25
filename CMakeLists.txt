@@ -79,8 +79,15 @@ target_include_directories(streamrelay_cluster PUBLIC src)
 target_link_libraries(streamrelay_cluster PUBLIC streamrelay_flv streamrelay_hls streamrelay_media Threads::Threads)
 configure_target(streamrelay_cluster)
 
+add_library(streamrelay_rtc STATIC
+    src/rtc/rtp_packet.cpp
+    src/rtc/rtc_server.cpp)
+target_include_directories(streamrelay_rtc PUBLIC src)
+target_link_libraries(streamrelay_rtc PUBLIC streamrelay_access streamrelay_network Threads::Threads)
+configure_target(streamrelay_rtc)
+
 add_executable(streamrelay src/main.cpp)
-target_link_libraries(streamrelay PRIVATE streamrelay_cluster streamrelay_flv streamrelay_hls streamrelay_rtmp streamrelay_media streamrelay_access)
+target_link_libraries(streamrelay PRIVATE streamrelay_rtc streamrelay_cluster streamrelay_flv streamrelay_hls streamrelay_rtmp streamrelay_media streamrelay_access)
 configure_target(streamrelay)
 
 add_executable(streamrelay_loadtest tools/loadtest.cpp)
@@ -131,6 +138,11 @@ if(BUILD_TESTING)
     configure_target(access_control_tests)
     gtest_discover_tests(access_control_tests PROPERTIES TIMEOUT 15)
 
+    add_executable(rtc_tests tests/rtc_test.cpp)
+    target_link_libraries(rtc_tests PRIVATE streamrelay_rtc streamrelay_access streamrelay_network GTest::gtest_main)
+    configure_target(rtc_tests)
+    gtest_discover_tests(rtc_tests PROPERTIES TIMEOUT 15)
+
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME process_lifecycle
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/process_test.py
@@ -151,6 +163,11 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/auth_relay_process_test.py
                 $<TARGET_FILE:streamrelay> -v)
     set_tests_properties(auth_relay_process_lifecycle PROPERTIES TIMEOUT 90)
+
+    add_test(NAME rtc_process_lifecycle
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rtc_process_test.py
+                $<TARGET_FILE:streamrelay> -v)
+    set_tests_properties(rtc_process_lifecycle PROPERTIES TIMEOUT 60)
 
     add_test(NAME loadtest_smoke
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/loadtest_test.py

@@ -26,6 +26,8 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 **当前收尾**　StreamRelay 独立里程碑（M0–M3.2）已有验收归档记录；媒体鉴权改动已于 2026-12-25 验收，补齐边界用例后四套回归各 85/85 通过，鉴权 HLS 已用 VLC 真实播放；详见[验证记录](docs/media-access-control-verification.md#8-鉴权边界测试与修复)。跨机监听、鉴权 Origin–Edge、长时间 / 鉴权模式容量验证和 M1.5 VLC 首帧优化未包含在媒体鉴权验收内；LiveMesh M4 双侧压测按需另定范围。
 
+**补充变更（2026-12-25 已验收并归档）**　`add-rtp-sfu-forwarding` 在 `--control-port` / `--control-token` 与 `--rtc-port` 同时配置时提供最小 RTP/SFU 转发（`HELLO` 票据绑定、PT 96/97 原样扇出、`/control/v1/rtc/sessions` 状态查询、撤销与到期断流）；Linux 四套预设 CTest 各 99/99 通过，并与 LiveMesh 完成真实麦位授权与 RTP 转发联调。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录见[归档变更](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)，不含 ICE/DTLS/SRTP/SDP、混流或转码；RTC 长时容量与多实例部署未验证。
+
 **后续补充变更（2026-12-25 已验收并归档）**　`add-configurable-listen-address`（`--listen` 监听地址、IP/localhost 归一 `__defaultVhost__`、Host 头严格校验，[归档记录](openspec/changes/archive/2026-12-25-add-configurable-listen-address/tasks.md)）与 `add-authenticated-origin-relay`（`relay` 回源票据、`X-Relay-Token`、Edge `--origin-relay-token`、401/403 冷却防打源与冷流结束响应修复，[归档记录](openspec/changes/archive/2026-12-25-add-authenticated-origin-relay/tasks.md)）已于 2026-12-25 验收并同步正式规格，四套 Linux 预设全量 CTest 各 94/94 通过，独立 Release 进程测试全过；本地改动未提交，验收不包含跨物理机部署与 TLS 加密回源。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
@@ -105,7 +107,7 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 **职责边界**　LiveMesh 管理 `room_id`、`live_id`、业务权限和不透明媒体引用。StreamRelay 管理流键、流代次、媒体连接和节点容量。适配器负责关联，业务侧不依赖媒体节点拓扑或内部流键格式。只有地址时，验收范围限于媒体互通，不用地址签发伪造就绪确认。
 
-**媒体鉴权与撤权（已于 2026-12-25 验收）**　可选 `--control-port` / `--control-token` 回环控制接口、不透明票据登记与撤销、真实流状态查询、RTMP/HTTP-FLV/HLS 入口鉴权和按票据断流已实现并完成边界测试、回归及 VLC 鉴权 HLS 互通验证；见[验证记录](docs/media-access-control-verification.md)和[现行规格](openspec/specs/media-access-control/spec.md)。旧场迟到通知由业务侧按 `live_id` 隔离。LiveMesh C4 连麦还需外部 RTC 能力，StreamRelay M1 至 M3 不含 RTC、混流或转码。
+**媒体鉴权与撤权（已于 2026-12-25 验收）**　可选 `--control-port` / `--control-token` 回环控制接口、不透明票据登记与撤销、真实流状态查询、RTMP/HTTP-FLV/HLS 入口鉴权和按票据断流已实现并完成边界测试、回归及 VLC 鉴权 HLS 互通验证；见[验证记录](docs/media-access-control-verification.md)和[现行规格](openspec/specs/media-access-control/spec.md)。旧场迟到通知由业务侧按 `live_id` 隔离。LiveMesh C4 连麦的真实 RTP/SFU 上游已有已验收变更 `add-rtp-sfu-forwarding`（最小转发，不含 ICE/DTLS/SRTP/SDP）；StreamRelay M1 至 M3 不含混流或转码。
 
 ## 里程碑交付
 

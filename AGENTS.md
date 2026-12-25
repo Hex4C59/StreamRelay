@@ -43,6 +43,7 @@
 | `src/main.cpp` | 启动、装配与停机 | 协议状态机和分发逻辑 |
 | `src/net/` | socket、Reactor、Buffer、定时器 | 理解流键、编码或协议命令 |
 | `src/access/` | 可选媒体鉴权票据存储、回环控制接口与流状态查询 | 协议状态机、业务房间或场次模型 |
+| `src/rtc/` | 可选最小 RTP/SFU 转发、UDP 端点票据鉴权与同键扇出 | 业务房间、混流、转码或 ICE/DTLS/SRTP |
 | `src/protocol/rtmp/` | 握手、分块、命令和媒体接入 | 管理观众列表或 GOP |
 | `src/media/` | MediaPacket、缓存、订阅、内存池及跳帧决策 | 直接操作 fd、解析 RTMP 或生成协议包 |
 | `src/protocol/flv/` | HTTP-FLV 封装、解封装和安全发送边界 | 决定回源重试或管理共享流状态 |

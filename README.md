@@ -56,6 +56,7 @@ cmake --build build/server --parallel 4
 | `--write-timeout-ms` | 1 至 3600000 | 5000 |
 | `--control-port` | 1 至 65535，仅回环监听，须与 `--control-token` 同时提供 | 无（关闭媒体鉴权） |
 | `--control-token` | 非空字符串，也可由 `STREAMRELAY_CONTROL_TOKEN` 提供 | 无（关闭媒体鉴权） |
+| `--rtc-port` | 0 至 65535，0 自动分配；须与 `--control-port` / `--control-token` 同时提供，UDP 监听与 `--listen` 同地址 | 无（关闭 RTC） |
 | `--origin-relay-token` | 非空不透明票据（仅 `--role edge` 可用，由 Origin 以 `purpose=relay` 登记） | 无（回源不带凭据） |
 
 启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据（`?token=...` 查询参数，不参与流键规范化），Edge 回源 HTTP-FLV 可使用 `relay` 票据（`X-Relay-Token` 请求头，见下文“鉴权模式下的 Origin–Edge 回源”一节）。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
@@ -81,6 +82,18 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 ```
 
 未配置控制参数时，发布与播放入口保持原有开放行为，控制接口不监听。票据不持久化，重启后需重新登记。
+
+### 最小 RTP/SFU 转发（可选）
+
+提供 `--control-port` / `--control-token` 与 `--rtc-port <port>` 后，StreamRelay 额外监听 `--listen` 地址上的 UDP 端口，并在 `READY` 行追加 `rtc.udp://<host>:<port>`。RTC 入口沿用控制面票据：先向 UDP 端口发送 `HELLO <stream_key> <token> publish|listen\n`，分别对应 `purpose=rtc_publish` 与 `purpose=rtc_listen`，成功返回 `HELLO_OK\n`，校验失败返回 `HELLO_DENIED\n` 或静默丢弃；票据用途与 `publish` / `watch` / `relay` 严格隔离。之后发布端发送 RFC 3550 RTP 包（版本 2，PT 96 H.264 / PT 97 AAC），StreamRelay 原样扇出给同 `stream_key` 的已授权订阅端，不做 ICE/DTLS/SRTP/SDP、混流或转码。撤销或到期票据会立即清除对应端点；`GET /control/v1/rtc/sessions?stream_key=...` 返回 `publishers`、`subscribers`、`receiving`、`generation`、`rtp_packets`、`dropped`。测试对端见 `tools/rtc_peer.py`，规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录见[归档变更](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)。
+
+```sh
+./build/debug/streamrelay --rtmp --http-port 8080 \
+  --control-port 1985 --control-token ctl-secret --rtc-port 1990
+# 为同一流键登记发布与订阅票据后
+python3 tools/rtc_peer.py send 'rtc://127.0.0.1:1990/__defaultVhost__/rtc/demo?token=<publish-ticket>'
+python3 tools/rtc_peer.py recv 'rtc://127.0.0.1:1990/__defaultVhost__/rtc/demo?token=<listen-ticket>'
+```
 
 ### 监听地址与流键虚拟主机（vhost）规则
 

@@ -282,8 +282,9 @@ std::size_t GrantStore::size() const {
 }
 
 ControlServer::ControlServer(ControlConfig config, std::shared_ptr<GrantStore> grants,
-                             StreamStateQuery query)
-    : config_(std::move(config)), grants_(std::move(grants)), query_(std::move(query)) {
+                             StreamStateQuery query, RtcSessionStateQuery rtc_query)
+    : config_(std::move(config)), grants_(std::move(grants)), query_(std::move(query)),
+      rtc_query_(std::move(rtc_query)) {
     if (!bind_listener()) {
         return;
     }
@@ -451,6 +452,20 @@ void ControlServer::handle_client(int fd) {
                        ",\"subscribers\":" + std::to_string(state.subscribers) + "}";
             response = http_response(200, "OK", response);
         }
+    } else if (method == "GET" && path == "/control/v1/rtc/sessions") {
+        const auto key_it = params.find("stream_key");
+        if (key_it == params.end() || key_it->second.empty() || !rtc_query_) {
+            response = http_response(400, "Bad Request", json_error("bad_request", "missing stream_key"));
+        } else {
+            const auto state = rtc_query_(key_it->second);
+            response = "{\"ok\":true,\"publishers\":" + std::to_string(state.publishers) +
+                       ",\"subscribers\":" + std::to_string(state.subscribers) +
+                       ",\"receiving\":" + std::string(state.receiving ? "true" : "false") +
+                       ",\"generation\":" + std::to_string(state.generation) +
+                       ",\"rtp_packets\":" + std::to_string(state.rtp_packets) +
+                       ",\"dropped\":" + std::to_string(state.dropped) + "}";
+            response = http_response(200, "OK", response);
+        }
     } else if (method == "POST" && path == "/control/v1/grants") {
         const auto token_it2 = params.find("token");
         const auto key_it = params.find("stream_key");
@@ -467,6 +482,10 @@ void ControlServer::handle_client(int fd) {
                 purpose = Purpose::kWatch;
             } else if (purpose_it->second == "relay") {
                 purpose = Purpose::kRelay;
+            } else if (purpose_it->second == "rtc_publish") {
+                purpose = Purpose::kRtcPublish;
+            } else if (purpose_it->second == "rtc_listen") {
+                purpose = Purpose::kRtcListen;
             } else {
                 valid = false;
             }
@@ -490,8 +509,9 @@ void ControlServer::handle_client(int fd) {
             response = http_response(200, "OK",
                                      "{\"ok\":true,\"closed\":" + std::to_string(closed) + "}");
         }
-    } else if (path == "/control/v1/streams" || path == "/control/v1/grants" ||
-               path == "/control/v1/grants/revoke" || (method != "GET" && method != "POST")) {
+    } else if (path == "/control/v1/streams" || path == "/control/v1/rtc/sessions" ||
+               path == "/control/v1/grants" || path == "/control/v1/grants/revoke" ||
+               (method != "GET" && method != "POST")) {
         response = http_response(405, "Method Not Allowed", json_error("method_not_allowed", "method not allowed"));
     } else {
         response = http_response(404, "Not Found", json_error("not_found", "unknown endpoint"));

@@ -24,6 +24,7 @@ struct Options {
     std::string ready_scheme = "tcp";
     std::uint16_t control_port = 0;
     std::string control_token;
+    std::uint16_t rtc_port = 0;
 };
 
 using TickCallback = std::function<void()>;
@@ -31,6 +32,7 @@ using TickCallback = std::function<void()>;
 void serve(const Options& options, SessionFactory factory = make_echo_session_factory(),
            SessionFactory http_factory = {}, TickCallback on_tick = {},
            std::shared_ptr<access::GrantStore> grants = {},
-           access::StreamStateQuery stream_state = {});
+           access::StreamStateQuery stream_state = {},
+           access::RtcSessionStateQuery rtc_state = {});
 
 }  // namespace streamrelay

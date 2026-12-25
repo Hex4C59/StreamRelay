@@ -8,6 +8,7 @@
 #include "protocol/rtmp/chunk.hpp"
 #include "protocol/rtmp/registry.hpp"
 #include "protocol/rtmp/session.hpp"
+#include "rtc/rtc_server.hpp"
 
 #include <arpa/inet.h>
 #include <charconv>
@@ -37,6 +38,7 @@ struct CliConfig {
     std::string origin_relay_token;
     bool has_control_port = false;
     bool has_control_token = false;
+    bool has_rtc_port = false;
 };
 
 int parse_int_in_range(std::string_view text, int minimum, int maximum, const std::string& key) {
@@ -91,7 +93,8 @@ CliConfig parse_cli(int argc, char** argv) {
             key != "--origin-max-concurrent" && key != "--origin-relay-token" &&
             key != "--port" && key != "--http-port" &&
             key != "--listen" && key != "--workers" && key != "--idle-timeout-ms" &&
-            key != "--write-timeout-ms" && key != "--control-port" && key != "--control-token") {
+            key != "--write-timeout-ms" && key != "--control-port" && key != "--control-token" &&
+            key != "--rtc-port") {
             throw std::invalid_argument("unknown option " + key);
         }
         if (++i == argc) {
@@ -146,6 +149,10 @@ CliConfig parse_cli(int argc, char** argv) {
         } else if (key == "--control-token") {
             cfg.has_control_token = true;
             cfg.options.control_token = std::string(text);
+        } else if (key == "--rtc-port") {
+            cfg.has_rtc_port = true;
+            cfg.options.rtc_port =
+                static_cast<std::uint16_t>(parse_int_in_range(text, 0, 65535, key));
         }
     }
 
@@ -173,6 +180,9 @@ CliConfig parse_cli(int argc, char** argv) {
     }
     if (cfg.has_control_token && cfg.options.control_token.empty()) {
         throw std::invalid_argument("empty control token");
+    }
+    if (cfg.has_rtc_port && !cfg.has_control_port) {
+        throw std::invalid_argument("--rtc-port requires --control-port and --control-token");
     }
 
     if (!has_rtmp_flag && !has_role_flag) {
@@ -206,8 +216,31 @@ int main(int argc, char** argv) {
         auto hub = std::make_shared<streamrelay::media::StreamHub>();
         auto hls = std::make_shared<streamrelay::hls::HlsManager>();
         std::shared_ptr<streamrelay::access::GrantStore> grants;
+        std::shared_ptr<streamrelay::rtc::RtcServer> rtc;
         if (cfg.has_control_port) {
             grants = std::make_shared<streamrelay::access::GrantStore>();
+            if (cfg.has_rtc_port) {
+                streamrelay::rtc::RtcConfig rtc_config;
+                rtc_config.port = cfg.options.rtc_port;
+                rtc_config.listen_address = cfg.options.listen_address;
+                rtc = std::make_shared<streamrelay::rtc::RtcServer>(rtc_config, grants);
+                if (!rtc->started()) throw std::runtime_error(rtc->start_error());
+                cfg.options.rtc_port = rtc->port();
+            }
+        }
+        streamrelay::access::RtcSessionStateQuery rtc_state;
+        if (rtc) {
+            rtc_state = [rtc](const std::string& key) {
+                const auto s = rtc->state(key);
+                streamrelay::access::RtcSessionState out;
+                out.publishers = s.publishers;
+                out.subscribers = s.subscribers;
+                out.receiving = s.receiving;
+                out.generation = s.generation;
+                out.rtp_packets = s.rtp_packets;
+                out.dropped = s.dropped;
+                return out;
+            };
         }
 
         if (cfg.role == ServerRole::kEdge) {
@@ -245,8 +278,9 @@ int main(int argc, char** argv) {
                 cfg.options, {},
                 streamrelay::flv::make_http_flv_session_factory(
                     hub, std::chrono::milliseconds(5000), {}, hls, std::move(hooks), grants),
-                std::move(on_tick), grants, {});
+                std::move(on_tick), grants, {}, std::move(rtc_state));
             relay->shutdown();
+            rtc.reset();
             return 0;
         }
 
@@ -311,7 +345,8 @@ int main(int argc, char** argv) {
                                                          std::move(lifecycle_observer), grants),
             streamrelay::flv::make_http_flv_session_factory(
                 hub, std::chrono::milliseconds(5000), {}, hls, {}, grants),
-            std::move(on_tick), grants, std::move(stream_state));
+            std::move(on_tick), grants, std::move(stream_state), std::move(rtc_state));
+        rtc.reset();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "START_FAILED " << error.what() << '\n';

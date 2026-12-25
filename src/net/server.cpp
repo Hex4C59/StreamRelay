@@ -73,7 +73,7 @@ Fd bind_listener_address(const std::string& ipv4, std::uint16_t port, std::uint1
 
 void serve(const Options& options, SessionFactory factory, SessionFactory http_factory,
            TickCallback on_tick, std::shared_ptr<access::GrantStore> grants,
-           access::StreamStateQuery stream_state) {
+           access::StreamStateQuery stream_state, access::RtcSessionStateQuery rtc_state) {
     prepare_diagnostics();
     sigset_t mask;
     sigemptyset(&mask);
@@ -108,7 +108,7 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
     if (options.control_port != 0) {
         control_server = std::make_shared<access::ControlServer>(
             access::ControlConfig{options.control_port, options.control_token},
-            grants, std::move(stream_state));
+            grants, std::move(stream_state), std::move(rtc_state));
         if (!control_server->started()) {
             const std::string error = control_server->start_error();
             control_server.reset();
@@ -143,7 +143,11 @@ void serve(const Options& options, SessionFactory factory, SessionFactory http_f
 
     const char* const bind_host = options.listen_address.c_str();
     constexpr const char* kSchemeSep = "://";
-    if (options.enable_primary && options.enable_http) {
+    if (options.enable_primary && options.enable_http && options.rtc_port != 0) {
+        std::printf("READY %s%s%s:%d %s%s%s:%d rtc.udp://%s:%d\n", options.ready_scheme.c_str(),
+                    kSchemeSep, bind_host, rtmp_port, "http", kSchemeSep, bind_host, http_port,
+                    bind_host, static_cast<int>(options.rtc_port));
+    } else if (options.enable_primary && options.enable_http) {
         std::printf("READY %s%s%s:%d %s%s%s:%d\n", options.ready_scheme.c_str(), kSchemeSep,
                     bind_host, rtmp_port, "http", kSchemeSep, bind_host, http_port);
     } else if (options.enable_http) {
