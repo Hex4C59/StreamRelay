@@ -1,7 +1,8 @@
 # Run with PowerShell 7. Only unpack pinned archives into the local player cache.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$cache = Join-Path (Split-Path -Parent $PSScriptRoot) '.cache/players'
+if (-not [IO.Path]::IsPathFullyQualified([string]$env:CACHE_ROOT)) { throw 'Set CACHE_ROOT to an absolute path first.' }
+$cache = Join-Path $env:CACHE_ROOT 'Packages/StreamRelay/players'
 
 function Get-VerifiedArchive {
     param([string]$Url, [string]$Algorithm, [string]$Expected)
@@ -50,9 +51,10 @@ try {
             throw "Incomplete VLC extraction at $vlc (missing $part)."
         }
     }
-    if (-not (Test-Path -LiteralPath $flv)) {
-        [IO.Directory]::CreateDirectory($flv) | Out-Null
-        tar -xzf $flvTar -C $flv
+    [IO.Directory]::CreateDirectory($flv) | Out-Null
+    if (-not (Get-ChildItem -LiteralPath $flv -Force | Select-Object -First 1)) {
+        # MSYS tar treats a drive letter followed by ':' as a remote archive.
+        & "$env:SystemRoot\System32\tar.exe" -xzf $flvTar -C $flv
         if ($LASTEXITCODE) { throw "tar failed to extract $flvTar (exit $LASTEXITCODE)." }
     }
     $scriptPath = Join-Path $flv 'package/dist/flv.min.js'

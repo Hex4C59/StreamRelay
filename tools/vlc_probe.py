@@ -15,7 +15,9 @@ import threading
 import time
 
 
-ROOT = Path(__file__).resolve().parents[1]
+CACHE = Path(os.environ.get("CACHE_ROOT", ""))
+if not CACHE.is_absolute():
+    raise SystemExit("Set CACHE_ROOT to an absolute path first.")
 WIDTH, HEIGHT = 1280, 720
 RATE = 48000
 BUFFERING, END_REACHED, ENCOUNTERED_ERROR = 0x103, 0x109, 0x10A
@@ -48,7 +50,7 @@ EventCallback = ct.CFUNCTYPE(None, ct.POINTER(VlcEvent), Ptr)
 
 
 def load_libvlc():
-    directory = ROOT / ".cache/players/vlc-3.0.24"
+    directory = CACHE / "Packages/StreamRelay/players/vlc-3.0.24"
     search_path = os.add_dll_directory(str(directory))
     # CDLL releases the GIL during stop, allowing outstanding callbacks to return.
     lib = ct.CDLL(str(directory / "libvlc.dll"))
@@ -293,7 +295,7 @@ def parse_args():
     parser.add_argument("--sample-s", type=float, default=5)
     parser.add_argument("--caching", type=int, default=300)
     parser.add_argument("--url", default="http://127.0.0.1:8080/live/demo.flv")
-    parser.add_argument("--out", type=Path, default=ROOT / "test-results/m15/vlc.jsonl")
+    parser.add_argument("--out", type=Path, default=CACHE / "TestResults/StreamRelay/m15/vlc.jsonl")
     parser.add_argument("--label", default="")
     args = parser.parse_args()
     if args.duration_s is None:

@@ -6,9 +6,11 @@
       "name": "base",
       "hidden": true,
       "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/${presetName}",
+      "condition": { "type": "matches", "string": "$penv{CACHE_ROOT}", "regex": "^/[^/]" },
+      "binaryDir": "$penv{CACHE_ROOT}/Build/StreamRelay/${presetName}",
       "environment": {
-        "GTest_ROOT": "${sourceDir}/.cache/googletest-1.17.0"
+        "GTest_ROOT": "$penv{CACHE_ROOT}/Packages/StreamRelay/googletest-1.17.0",
+        "PYTHONDONTWRITEBYTECODE": "1"
       },
       "cacheVariables": {
         "BUILD_TESTING": "ON",

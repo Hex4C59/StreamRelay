@@ -1,7 +1,7 @@
 // node tools/obs_control.mjs [--url ws://127.0.0.1:4455] setup [--assets DIR] | scene A|B | start | stop | status
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
@@ -204,13 +204,18 @@ async function main() {
         allowPositionals: true,
         options: {
             url: { type: 'string', default: 'ws://127.0.0.1:4455' },
-            assets: { type: 'string', default: resolve(import.meta.dirname, '../.cache/m15') },
+            assets: { type: 'string' },
         },
     });
     const [command, scene] = positionals;
     if (!['setup', 'scene', 'start', 'stop', 'status'].includes(command) ||
         (command === 'scene' ? positionals.length !== 2 || !['A', 'B'].includes(scene) : positionals.length !== 1)) {
         throw new Error('Use setup [--assets DIR], scene A|B, start, stop or status [--url WS_URL]');
+    }
+    if (command === 'setup' && !values.assets) {
+        const cache = process.env.CACHE_ROOT;
+        if (!cache || !isAbsolute(cache)) throw new Error('Set CACHE_ROOT to an absolute path or pass --assets.');
+        values.assets = join(cache, 'Packages/StreamRelay/m15');
     }
     const socket = new WebSocket(values.url);
     try {

@@ -13,7 +13,7 @@
 | 内存、未定义行为与竞争检查 | Clang 18.1.3，ASan 和 UBSan 同组，TSan 单独构建 |
 | 单元测试环境 | GoogleTest 1.17.0，项目本地静态库，未链接到服务进程 |
 
-在 Linux 项目根目录执行。首次准备 GoogleTest 见[单元测试环境](../README.md#准备单元测试环境)。四个预设分别写入自己的 `build-<预设名>/`，不会复用原有 `build/`。
+以下为 M0 当时的历史命令（最小入口会自行退出），不要直接用于现行服务。现在请按[当前构建和测试步骤](../README.md#在-linux-下编译和运行)设置 `CACHE_ROOT`、准备 GoogleTest 和运行四个预设；服务进程生命周期由 CTest 验证。
 
 ```bash
 set -e

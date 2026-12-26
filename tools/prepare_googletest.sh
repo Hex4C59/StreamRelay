@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ! ${CACHE_ROOT:-} =~ ^/[^/] ]]; then
+    printf '%s\n' 'Set CACHE_ROOT to an absolute cache directory (WSL: /mnt/e/Cache).' >&2
+    exit 1
+fi
 version=1.17.0
 sha256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
-prefix="$root/.cache/googletest-$version"
+packages="$CACHE_ROOT/Packages/StreamRelay"
+prefix="$packages/googletest-$version"
 archive="$prefix.tar.gz"
-mkdir -p "$root/.cache"
+mkdir -p "$packages"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 

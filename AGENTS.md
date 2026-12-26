@@ -29,7 +29,7 @@
 
 ## 代码与构建
 
-- 目标平台为 Linux，使用 C++17 和 CMake。构建目录与源码分离。源文件显式加入目标，编译选项按目标设置，禁止全局关闭警告。
+- 目标平台为 Linux，使用 C++17 和 CMake。构建目录与源码分离。在 WSL 先 `export CACHE_ROOT=/mnt/e/Cache`，预设输出 `$CACHE_ROOT/Build/StreamRelay/<配置>`，独立服务输出 `$CACHE_ROOT/Build/StreamRelay/server`，详见 [README](README.md#在-linux-下编译和运行)。源文件显式加入目标，编译选项按目标设置，禁止全局关闭警告。
 - 每层二进制协议必须自行解析和封装。禁止通过 FFmpeg 命令行、libav*、外部 RTMP 或流媒体库实现业务。OBS、VLC、flv.js 只用作互操作客户端。
 - 使用 UTF-8、LF、4 空格缩进。类型用 PascalCase，函数、变量和文件用 snake_case，常量用 kPascalCase。头文件自包含，不在头文件引入全局 using namespace。
 - 优先平坦控制流和提前返回。禁止无意义的单行转发、预设多层继承和没有实际使用方的通用框架。注释说明所有权、字节序、状态约束或异常原因。

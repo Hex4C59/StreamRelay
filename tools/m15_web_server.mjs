@@ -1,15 +1,17 @@
-// node tools/m15_web_server.mjs --launch --query "mode=first-frame&runs=30" --out test-results/m15/flv.jsonl
+// node tools/m15_web_server.mjs --launch --query "mode=first-frame&runs=30"
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const root = resolve(import.meta.dirname, '..');
+const cache = process.env.CACHE_ROOT;
+if (!cache || !isAbsolute(cache)) throw new Error('Set CACHE_ROOT to an absolute path first.');
+const packages = join(cache, 'Packages/StreamRelay');
 const { values } = parseArgs({
     options: {
         port: { type: 'string', default: '8090' },
-        out: { type: 'string', default: join(root, 'test-results/m15/flvjs.jsonl') },
+        out: { type: 'string', default: join(cache, 'TestResults/StreamRelay/m15/flvjs.jsonl') },
         launch: { type: 'boolean', default: false },
         headless: { type: 'boolean', default: false },
         query: { type: 'string', default: '' },
@@ -23,7 +25,7 @@ if (!(timeout >= 1 && timeout <= 2147483647)) throw new Error('Invalid --timeout
 
 const origin = 'http://127.0.0.1:' + port;
 const page = readFileSync(join(import.meta.dirname, 'flvjs_probe.html'));
-const library = readFileSync(join(root, '.cache/players/flv.js-1.6.2/package/dist/flv.min.js'));
+const library = readFileSync(join(packages, 'players/flv.js-1.6.2/package/dist/flv.min.js'));
 mkdirSync(dirname(values.out), { recursive: true });
 let chrome;
 let timer;
@@ -113,7 +115,7 @@ server.listen(port, '127.0.0.1', () => {
     }, timeout);
     if (!values.launch) return;
     const chromeArgs = [
-        '--user-data-dir=' + join(root, '.cache/chrome-m15'),
+        '--user-data-dir=' + join(cache, 'Temp/StreamRelay/chrome-m15'),
         '--autoplay-policy=no-user-gesture-required',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',

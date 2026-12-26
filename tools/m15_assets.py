@@ -1,6 +1,7 @@
 """Generate seamless, half-scale stereo tones for the two M1.5 scenes."""
 import argparse
 import math
+import os
 from pathlib import Path
 import struct
 import wave
@@ -20,8 +21,13 @@ def write_tone(path, frequency):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[1] / ".cache/m15")
+    parser.add_argument("--out-dir", type=Path)
     output = parser.parse_args().out_dir
+    if output is None:
+        cache = Path(os.environ.get("CACHE_ROOT", ""))
+        if not cache.is_absolute():
+            parser.error("Set CACHE_ROOT to an absolute path or pass --out-dir.")
+        output = cache / "Packages/StreamRelay/m15"
     output.mkdir(parents=True, exist_ok=True)
     for hz in (440, 880):
         write_tone(output / f"tone_{hz}.wav", hz)

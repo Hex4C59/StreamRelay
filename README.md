@@ -10,14 +10,16 @@ StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITEC
 
 ## 在 Linux 下编译和运行
 
-在项目根目录执行。WSL 可先执行 `cd /mnt/d/Projects/Applications/StreamRelay`。开发预设需要 CMake 3.21+、GNU Make、GCC 和 Python 3.8+。首次按下方说明准备 GoogleTest。
+在项目根目录执行。WSL 可先执行 `cd /mnt/e/Projects/AudioVideo/StreamRelay`。开发预设需要 CMake 3.21+、GNU Make、GCC 和 Python 3.8+。每个新终端先将 `CACHE_ROOT` 设为源码树外的绝对目录（原生 Linux 可用 `export CACHE_ROOT="$HOME/.cache"`）。以下命令使用同一终端；预设在未设置缓存根时不可用。
 
 ```sh
+export CACHE_ROOT=/mnt/e/Cache  # WSL
+export SR_BUILD="$CACHE_ROOT/Build/StreamRelay"
 bash tools/prepare_googletest.sh
 cmake --preset debug
 cmake --build --preset debug --parallel 4
 ctest --preset debug
-./build/debug/streamrelay --rtmp --port 1935 --http-port 8080
+"$SR_BUILD/debug/streamrelay" --rtmp --port 1935 --http-port 8080
 ```
 
 等待唯一一行 `READY`，依次包含 RTMP 推流监听地址（默认 `127.0.0.1:1935`）和 HTTP-FLV 播放监听地址（默认 `127.0.0.1:8080`）。指定 `--listen` 时，`READY` 报告实际绑定地址（如 `--listen 0.0.0.0` 输出 `0.0.0.0:<port>`，此时回环与本机非回环网卡地址均可连接）。随后：
@@ -33,9 +35,9 @@ ctest --preset debug
 将 `debug` 换成 `release`、`asan-ubsan` 或 `tsan` 可独立复测。后两套需要 Clang 及对应运行库。只构建服务时可使用 CMake 3.16+，无需测试工具。
 
 ```sh
-cmake -S . -B build/server -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build/server --parallel 4
-./build/server/streamrelay --rtmp --workers 2 --port 0 --http-port 0
+cmake -S . -B "$SR_BUILD/server" -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build "$SR_BUILD/server" --parallel 4
+"$SR_BUILD/server/streamrelay" --rtmp --workers 2 --port 0 --http-port 0
 ```
 
 ## 启动参数
@@ -63,7 +65,7 @@ cmake --build build/server --parallel 4
 启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据（`?token=...` 查询参数，不参与流键规范化），Edge 回源 HTTP-FLV 可使用 `relay` 票据（`X-Relay-Token` 请求头，见下文“鉴权模式下的 Origin–Edge 回源”一节）。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
 
 ```sh
-./build/debug/streamrelay --rtmp --port 1935 --http-port 8080 \
+"$SR_BUILD/debug/streamrelay" --rtmp --port 1935 --http-port 8080 \
   --control-port 1985 --control-token ctl-secret
 # 登记票据（expires_at_ms 为 Unix epoch 毫秒）
 curl -X POST -H 'X-Control-Token: ctl-secret' \
@@ -91,7 +93,7 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 服务端按 `keepalive_interval`（默认 1 秒）向活动端点发送 `KEEPALIVE\n`；已登记端点发送 `PING\n` 刷新活跃并收到 `PONG\n`（未知地址静默丢弃）。超过 `--rtc-idle-timeout-ms`（默认 30000）未活跃的端点被移除并尽力收到一次 `TIMEOUT\n`，其票据不被撤销，可原票据重新 `HELLO`；票据撤销或自身到期则立即清除对应端点，旧票据 `HELLO` 得到 `HELLO_DENIED\n`。`GET /control/v1/rtc/sessions?stream_key=...` 返回 `publishers`、`subscribers`、`receiving`、`generation`、`rtp_packets`、`dropped`；无活动端点的流状态归零。测试对端见 `tools/rtc_peer.py`（`--ping-interval-ms` 发送 `PING` 保活）。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录分为[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)与[会话和撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)。
 
 ```sh
-./build/debug/streamrelay --rtmp --http-port 8080 \
+"$SR_BUILD/debug/streamrelay" --rtmp --http-port 8080 \
   --control-port 1985 --control-token ctl-secret --rtc-port 1990
 # 为同一流键登记发布与订阅票据后
 python3 tools/rtc_peer.py send 'rtc://127.0.0.1:1990/__defaultVhost__/rtc/demo?token=<publish-ticket>'
@@ -108,7 +110,7 @@ python3 tools/rtc_peer.py recv 'rtc://127.0.0.1:1990/__defaultVhost__/rtc/demo?t
 
 ```sh
 # 在 IP 为 192.168.1.20 的 Linux 机器上监听所有网卡（无鉴权示例）
-./build/debug/streamrelay --rtmp --listen 0.0.0.0 --port 1935 --http-port 8080
+"$SR_BUILD/debug/streamrelay" --rtmp --listen 0.0.0.0 --port 1935 --http-port 8080
 # 主播推流：rtmp://192.168.1.20:1935/live/demo
 # 观众播放：http://192.168.1.20:8080/live/demo.flv 或 http://192.168.1.20:8080/live/demo.m3u8
 # 注意：监听 0.0.0.0 且未开媒体鉴权时，同一网络内任何人都能推流/拉流，生产环境请配合控制票据或网络隔离。
@@ -135,7 +137,7 @@ python3 tools/rtc_peer.py recv 'rtc://127.0.0.1:1990/__defaultVhost__/rtc/demo?t
 
 ```sh
 # 1) Origin 开启鉴权（监听所有网卡以便 Edge 连接）
-./build/debug/streamrelay --rtmp --listen 0.0.0.0 --port 1935 --http-port 8080 \
+"$SR_BUILD/debug/streamrelay" --rtmp --listen 0.0.0.0 --port 1935 --http-port 8080 \
   --control-port 1985 --control-token origin-ctl-secret
 
 # 2) 在 Origin 上登记 relay 票据（stream_key 需与实际推流一致）
@@ -147,7 +149,7 @@ curl -X POST -H 'X-Control-Token: origin-ctl-secret' \
   http://127.0.0.1:1985/control/v1/grants
 
 # 3) Edge 携带回源票据拉流（本例 Edge 本地同时开启观众 watch 鉴权）
-./build/debug/streamrelay --role edge --origin 127.0.0.1:8080 --http-port 8081 \
+"$SR_BUILD/debug/streamrelay" --role edge --origin 127.0.0.1:8080 --http-port 8081 \
   --origin-relay-token my-edge-relay-ticket \
   --control-port 1986 --control-token edge-ctl-secret
 ```
@@ -181,11 +183,15 @@ curl -X POST -H 'X-Control-Token: origin-ctl-secret' \
 
 媒体接入上限为 4096 条，含待交接连接（独立控制接口不占用媒体连接槽位）。每个工作线程待交接连接最多 64 条、跨线程定向出站任务最多 8192 项、连接工作任务最多 32768 项。媒体负载由全局有界分级内存池分配（`2 KiB` / `16 KiB` / `64 KiB` / `256 KiB` 四档，总硬上限 `64 MiB`），HTTP-FLV 多观众通过 `sendmsg` 零拷贝共享只读负载。RTMP 连接输出上限 256 KiB，HTTP-FLV 播放连接慢读高低水位 `128 KiB / 512 KiB`、硬上限 `2 MiB`、IDR 等待上限 `10 s`；HTTP 请求头上限 8 KiB。RTMP 协议层入站 Chunk Size 上限 65536 字节（服务端出站 4096 字节），单条控制/AMF0 消息上限 64 KiB，单条音视频消息上限 2 MiB，AMF0 最大嵌套深度 16，单连接活跃 `csid` 上限 64。
 
+## 本机播放器测试工具
+
+Windows PowerShell 7 中先设置 `$env:CACHE_ROOT = 'E:\Cache'`（或 `. E:\env.ps1`）。运行 `pwsh -NoProfile -File tools/prepare_players.ps1` 将校验后的 VLC、flv.js 准备到 `Packages/StreamRelay/players`；`python tools/m15_assets.py` 在 `Packages/StreamRelay/m15` 生成测试音。`obs_control.mjs setup` 默认从该处读取素材。VLC、flv.js 探针默认输出到 `TestResults/StreamRelay/m15`，专用浏览器目录在 `Temp/StreamRelay/chrome-m15`，均相对于缓存根。这些工具不参与服务端构建。
+
 ## 准备单元测试环境
 
-在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `.cache/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
+在 Linux 运行 `bash tools/prepare_googletest.sh`。脚本首次通过 curl 下载 GoogleTest 1.17.0 源码，用 SHA-256 核对后本地编译，安装到 `$CACHE_ROOT/Packages/StreamRelay/googletest-1.17.0/`。再次运行复用已校验的压缩包。无需安装到系统目录。该步骤需要 Bash、curl、tar、sha256sum、CMake 和 C++17 工具链。
 
-预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle`、`access_process_lifecycle`、`listen_address_lifecycle` 和 `auth_relay_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py ./build/debug/streamrelay -v`、`python3 tests/access_process_test.py ./build/debug/streamrelay -v`、`python3 tests/listen_address_test.py ./build/debug/streamrelay -v` 与 `python3 tests/auth_relay_process_test.py ./build/debug/streamrelay -v` 单独执行）。
+预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle`、`access_process_lifecycle`、`listen_address_lifecycle` 和 `auth_relay_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py "$SR_BUILD/debug/streamrelay" -v`、`python3 tests/access_process_test.py "$SR_BUILD/debug/streamrelay" -v`、`python3 tests/listen_address_test.py "$SR_BUILD/debug/streamrelay" -v` 与 `python3 tests/auth_relay_process_test.py "$SR_BUILD/debug/streamrelay" -v` 单独执行）。
 
 RTC 回归包括 `rtc_tests` 的 RTP 解析和会话单元测试，以及 `rtc_process_lifecycle` 的真实 UDP 进程测试。可用 `ctest --preset debug -R '^(RtpPacketTest\.|RtcServerTest\.|rtc_process_lifecycle$)'` 单独运行，不需要启动 LiveMesh。
 
@@ -208,11 +214,12 @@ RTC 回归包括 `rtc_tests` 的 RTP 解析和会话单元测试，以及 `rtc_p
 构建 Release 服务端与独立压测工具后，可一键复现单流 1,000 路、10 流分散、5% 慢读混合及 Origin-Edge 1,000 路回源四组场景（完整环境、瓶颈与优化前后对比见 [M3.2 调优报告](docs/m3.2-tuning-report.md)）：
 
 ```sh
-cmake -S . -B build/server -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build/server --parallel 4
+cmake -S . -B "$SR_BUILD/server" -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build "$SR_BUILD/server" --parallel 4
+mkdir -p "$CACHE_ROOT/TestResults/StreamRelay"
 python3 tools/run_m32_bench.py \
-  --server ./build/server/streamrelay \
-  --loadtest ./build/server/streamrelay_loadtest \
+  --server "$SR_BUILD/server/streamrelay" \
+  --loadtest "$SR_BUILD/server/streamrelay_loadtest" \
   --workers 4 --viewers 1000 --bitrate-kbps 1000 --connect-rate 250 --duration-sec 20 \
-  --json-out build/server/m32_optimized.json
+  --json-out "$CACHE_ROOT/TestResults/StreamRelay/m32_optimized.json"
 ```
