@@ -2,8 +2,11 @@
 """Minimal StreamRelay RTC test peer: HELLO handshake plus RFC 3550 RTP send/recv.
 
 Usage:
-  rtc_peer.py send <rtc://host:port/stream_key?token=...> [--count N] [--interval-ms M]
-  rtc_peer.py recv <rtc://host:port/stream_key?token=...> [--count N] [--timeout-ms M]
+  rtc_peer.py send <rtc://host:port/stream_key?token=...> [--count N] [--interval-ms M] [--ping-interval-ms P]
+  rtc_peer.py recv <rtc://host:port/stream_key?token=...> [--count N] [--timeout-ms M] [--ping-interval-ms P]
+
+--ping-interval-ms sends PING keepalives so a silent listener is not removed by the
+server idle timeout; the server answers PONG.
 
 This tool is for process and joint interop tests only; it is not a runtime dependency.
 """
@@ -52,12 +55,18 @@ def main():
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--interval-ms", type=int, default=20)
     parser.add_argument("--timeout-ms", type=int, default=3000)
+    parser.add_argument("--ping-interval-ms", type=int, default=0)
     args = parser.parse_args()
+    ping_seconds = args.ping_interval_ms / 1000.0
 
     if args.mode == "send":
         sock = open_peer(args.url, "publish")
         try:
+            last_ping = time.monotonic()
             for i in range(args.count):
+                if ping_seconds > 0 and time.monotonic() - last_ping >= ping_seconds:
+                    sock.sendall(b"PING\n")
+                    last_ping = time.monotonic()
                 sock.sendall(rtp_packet(i + 1, 1000 + i * 3000))
                 if args.interval_ms:
                     time.sleep(args.interval_ms / 1000.0)
@@ -70,15 +79,25 @@ def main():
     sock = open_peer(args.url, "listen")
     received = 0
     deadline = time.monotonic() + args.timeout_ms / 1000.0
+    last_ping = time.monotonic()
     try:
         while received < args.count:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            if ping_seconds > 0 and now - last_ping >= ping_seconds:
+                sock.sendall(b"PING\n")
+                last_ping = now
+            remaining = deadline - now
             if remaining <= 0:
                 break
+            if ping_seconds > 0:
+                until_ping = ping_seconds - (time.monotonic() - last_ping)
+                remaining = min(remaining, max(until_ping, 0.01))
             sock.settimeout(remaining)
             try:
                 data = sock.recv(2048)
             except socket.timeout:
+                if ping_seconds > 0 and deadline - time.monotonic() > 0:
+                    continue
                 break
             if len(data) >= 12 and data[0] >> 6 == 2 and (data[1] & 0x7F) in (96, 97):
                 received += 1

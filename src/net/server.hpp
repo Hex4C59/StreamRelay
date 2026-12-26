@@ -25,6 +25,7 @@ struct Options {
     std::uint16_t control_port = 0;
     std::string control_token;
     std::uint16_t rtc_port = 0;
+    int rtc_idle_timeout_ms = 30000;
 };
 
 using TickCallback = std::function<void()>;

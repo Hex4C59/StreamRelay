@@ -39,6 +39,7 @@ struct CliConfig {
     bool has_control_port = false;
     bool has_control_token = false;
     bool has_rtc_port = false;
+    bool has_rtc_idle_timeout = false;
 };
 
 int parse_int_in_range(std::string_view text, int minimum, int maximum, const std::string& key) {
@@ -94,7 +95,7 @@ CliConfig parse_cli(int argc, char** argv) {
             key != "--port" && key != "--http-port" &&
             key != "--listen" && key != "--workers" && key != "--idle-timeout-ms" &&
             key != "--write-timeout-ms" && key != "--control-port" && key != "--control-token" &&
-            key != "--rtc-port") {
+            key != "--rtc-port" && key != "--rtc-idle-timeout-ms") {
             throw std::invalid_argument("unknown option " + key);
         }
         if (++i == argc) {
@@ -153,6 +154,9 @@ CliConfig parse_cli(int argc, char** argv) {
             cfg.has_rtc_port = true;
             cfg.options.rtc_port =
                 static_cast<std::uint16_t>(parse_int_in_range(text, 0, 65535, key));
+        } else if (key == "--rtc-idle-timeout-ms") {
+            cfg.has_rtc_idle_timeout = true;
+            cfg.options.rtc_idle_timeout_ms = parse_int_in_range(text, 1, 3600000, key);
         }
     }
 
@@ -183,6 +187,9 @@ CliConfig parse_cli(int argc, char** argv) {
     }
     if (cfg.has_rtc_port && !cfg.has_control_port) {
         throw std::invalid_argument("--rtc-port requires --control-port and --control-token");
+    }
+    if (cfg.has_rtc_idle_timeout && !cfg.has_rtc_port) {
+        throw std::invalid_argument("--rtc-idle-timeout-ms requires --rtc-port");
     }
 
     if (!has_rtmp_flag && !has_role_flag) {
@@ -223,6 +230,8 @@ int main(int argc, char** argv) {
                 streamrelay::rtc::RtcConfig rtc_config;
                 rtc_config.port = cfg.options.rtc_port;
                 rtc_config.listen_address = cfg.options.listen_address;
+                rtc_config.idle_timeout =
+                    std::chrono::milliseconds(cfg.options.rtc_idle_timeout_ms);
                 rtc = std::make_shared<streamrelay::rtc::RtcServer>(rtc_config, grants);
                 if (!rtc->started()) throw std::runtime_error(rtc->start_error());
                 cfg.options.rtc_port = rtc->port();

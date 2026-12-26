@@ -64,6 +64,11 @@ bool split_hello(std::string_view line, std::string& stream_key, std::string& to
     return false;
 }
 
+bool is_ping_line(const std::uint8_t* data, std::size_t size) {
+    const std::string_view line(reinterpret_cast<const char*>(data), size);
+    return line == "PING\n" || line == "PING\r\n";
+}
+
 }  // namespace
 
 struct RtcServer::Endpoint {
@@ -72,6 +77,7 @@ struct RtcServer::Endpoint {
     std::string stream_key;
     std::string token;
     access::Purpose purpose = access::Purpose::kRtcListen;
+    bool authorized = false;
     std::chrono::steady_clock::time_point last_seen;
 };
 
@@ -145,6 +151,16 @@ RtcState RtcServer::state(const std::string& stream_key) const {
     return it == state_snapshots_.end() ? RtcState{} : it->second;
 }
 
+std::size_t RtcServer::endpoint_count() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return endpoints_.size();
+}
+
+std::size_t RtcServer::stream_count() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return streams_.size();
+}
+
 void RtcServer::loop() {
     const int fd = socket_.get();
     std::array<std::uint8_t, 4096> buf{};
@@ -184,31 +200,32 @@ void RtcServer::loop() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     endpoints_.clear();
     streams_.clear();
+    state_snapshots_.clear();
 }
 
 void RtcServer::handle_datagram(const std::uint8_t* data, std::size_t size,
                                 const EndpointKey& from) {
     const bool is_hello = size >= 5 && std::memcmp(data, "HELLO", 5) == 0;
+    const bool is_ping = is_ping_line(data, size);
     std::shared_ptr<Endpoint> ep;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (const auto& [id, candidate] : endpoints_) {
-            if (candidate->key == from) {
-                ep = candidate;
-                break;
-            }
+        const auto it = endpoints_.find(from);
+        if (it != endpoints_.end()) {
+            ep = it->second;
+            ep->last_seen = std::chrono::steady_clock::now();
         }
     }
-    if (ep) {
-        ep->last_seen = std::chrono::steady_clock::now();
-        if (is_hello) {
-            handle_hello(data, size, from);
-        } else {
-            handle_rtp(data, size, ep);
-        }
+    if (is_hello) {
+        handle_hello(data, size, from);
         return;
     }
-    if (is_hello) handle_hello(data, size, from);
+    if (!ep || !ep->authorized) return;
+    if (is_ping) {
+        send_status(from, "PONG\n");
+        return;
+    }
+    handle_rtp(data, size, ep);
 }
 
 void RtcServer::send_status(const EndpointKey& to, std::string_view status) {
@@ -225,33 +242,20 @@ void RtcServer::handle_hello(const std::uint8_t* data, std::size_t size,
                      stream_key, token, purpose)) {
         return;
     }
+    const std::uint64_t id = next_endpoint_id_.fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (const auto& [id, ep] : endpoints_) {
-            if (ep->key == from && (ep->stream_key != stream_key || ep->token != token ||
-                                    ep->purpose != purpose)) {
-                send_status(from, "HELLO_DENIED\n");
+        const auto existing = endpoints_.find(from);
+        if (existing != endpoints_.end()) {
+            const auto& ep = existing->second;
+            if (ep->authorized && ep->stream_key == stream_key && ep->token == token &&
+                ep->purpose == purpose) {
+                send_status(from, "HELLO_OK\n");
                 return;
             }
+            send_status(from, "HELLO_DENIED\n");
+            return;
         }
-    }
-
-    const std::uint64_t id = next_endpoint_id_.fetch_add(1);
-    SessionContext ctx;
-    ctx.connection_id = id;
-    // Called by GrantStore::revoke/sweep_expired under the store lock; never call back into it.
-    ctx.post_task = [this, id](AsyncTaskFn) {
-        remove_endpoint(id);
-        return true;
-    };
-    if (!grants_->authorize(token, stream_key, purpose, ctx)) {
-        send_status(from, "HELLO_DENIED\n");
-        return;
-    }
-
-    bool accepted = false;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
         if (endpoints_.size() >= config_.max_endpoints) {
             send_status(from, "HELLO_DENIED\n");
             return;
@@ -262,26 +266,65 @@ void RtcServer::handle_hello(const std::uint8_t* data, std::size_t size,
         ep->stream_key = stream_key;
         ep->token = token;
         ep->purpose = purpose;
+        ep->authorized = false;
         ep->last_seen = std::chrono::steady_clock::now();
-        endpoints_.emplace(id, ep);
-
-        auto& stream = streams_[stream_key];
-        if (purpose == access::Purpose::kRtcPublish) {
-            if (stream.publisher && stream.publisher->id != id) {
-                stream.publisher.reset();
-                stream.rtp_packets = 0;
-            }
-            stream.publisher = ep;
-            stream.generation = next_generation_++;
-            stream.rtp_packets = 0;
-            stream.dropped = 0;
-        } else {
-            stream.listeners[id] = ep;
-        }
-        publish_state_locked(stream_key, stream);
-        accepted = true;
+        endpoints_.emplace(from, std::move(ep));
     }
-    if (accepted) send_status(from, "HELLO_OK\n");
+
+    SessionContext ctx;
+    ctx.connection_id = id;
+    // Called by GrantStore::revoke/sweep_expired under the store lock; never call back into it.
+    ctx.post_task = [this, id, from](AsyncTaskFn) {
+        remove_endpoint(id, from);
+        return true;
+    };
+    if (!grants_->authorize(token, stream_key, purpose, ctx)) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        (void)remove_endpoint_locked(from, id);
+        send_status(from, "HELLO_DENIED\n");
+        return;
+    }
+    if (config_.after_authorize) config_.after_authorize();
+
+    std::vector<std::pair<std::string, std::uint64_t>> stale_connections;
+    bool activated = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const auto it = endpoints_.find(from);
+        if (it != endpoints_.end() && it->second->id == id) {
+            const auto ep = it->second;
+            ep->authorized = true;
+            auto& stream = streams_[stream_key];
+            if (purpose == access::Purpose::kRtcPublish) {
+                if (stream.publisher && stream.publisher->id != ep->id) {
+                    const auto old = stream.publisher;
+                    const auto old_it = endpoints_.find(old->key);
+                    if (old_it != endpoints_.end() && old_it->second->id == old->id) {
+                        endpoints_.erase(old_it);
+                    }
+                    stale_connections.emplace_back(old->token, old->id);
+                }
+                stream.publisher = ep;
+                stream.generation = next_generation_++;
+                stream.rtp_packets = 0;
+                stream.dropped = 0;
+            } else {
+                stream.listeners[ep->id] = ep;
+            }
+            publish_state_locked(stream_key, stream);
+            activated = true;
+        }
+    }
+    if (!activated) {
+        // A concurrent revoke or ticket expiry removed the reservation while authorizing.
+        grants_->detach(token, id);
+        send_status(from, "HELLO_DENIED\n");
+        return;
+    }
+    for (const auto& [stale_token, stale_id] : stale_connections) {
+        grants_->detach(stale_token, stale_id);
+    }
+    send_status(from, "HELLO_OK\n");
 }
 
 void RtcServer::publish_state_locked(const std::string& stream_key, const StreamState& stream) {
@@ -295,13 +338,45 @@ void RtcServer::publish_state_locked(const std::string& stream_key, const Stream
     state_snapshots_[stream_key] = snapshot;
 }
 
+void RtcServer::detach_endpoint_locked(const std::shared_ptr<Endpoint>& ep) {
+    const auto stream_it = streams_.find(ep->stream_key);
+    if (stream_it == streams_.end()) return;
+    auto& stream = stream_it->second;
+    if (stream.publisher && stream.publisher->id == ep->id) {
+        stream.publisher.reset();
+        stream.rtp_packets = 0;
+    }
+    stream.listeners.erase(ep->id);
+    if (!stream.publisher && stream.listeners.empty()) {
+        streams_.erase(stream_it);
+        state_snapshots_.erase(ep->stream_key);
+        return;
+    }
+    publish_state_locked(ep->stream_key, stream);
+}
+
+std::shared_ptr<RtcServer::Endpoint> RtcServer::remove_endpoint_locked(const EndpointKey& key,
+                                                                       std::uint64_t id) {
+    const auto it = endpoints_.find(key);
+    if (it == endpoints_.end() || it->second->id != id) return nullptr;
+    const auto ep = it->second;
+    endpoints_.erase(it);
+    detach_endpoint_locked(ep);
+    return ep;
+}
+
+void RtcServer::remove_endpoint(std::uint64_t id, const EndpointKey& key) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    (void)remove_endpoint_locked(key, id);
+}
+
 void RtcServer::handle_rtp(const std::uint8_t* data, std::size_t size,
                            const std::shared_ptr<Endpoint>& sender) {
-    const auto ep = std::static_pointer_cast<Endpoint>(sender);
-    if (!ep || ep->purpose != access::Purpose::kRtcPublish) return;
+    const auto ep = sender;
+    if (!ep || !ep->authorized || ep->purpose != access::Purpose::kRtcPublish) return;
     if (!parse_rtp_packet(data, size).has_value()) return;
     std::lock_guard<std::mutex> lock(state_mutex_);
-    auto it = streams_.find(ep->stream_key);
+    const auto it = streams_.find(ep->stream_key);
     if (it == streams_.end() || !it->second.publisher ||
         it->second.publisher->id != ep->id) {
         return;
@@ -319,36 +394,29 @@ void RtcServer::handle_rtp(const std::uint8_t* data, std::size_t size,
     publish_state_locked(ep->stream_key, stream);
 }
 
-void RtcServer::remove_endpoint(std::uint64_t id) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    auto it = endpoints_.find(id);
-    if (it == endpoints_.end()) return;
-    const auto ep = it->second;
-    endpoints_.erase(it);
-    auto stream_it = streams_.find(ep->stream_key);
-    if (stream_it == streams_.end()) return;
-    auto& stream = stream_it->second;
-    if (stream.publisher && stream.publisher->id == id) {
-        stream.publisher.reset();
-        stream.rtp_packets = 0;
-    }
-    stream.listeners.erase(id);
-    publish_state_locked(ep->stream_key, stream);
-}
-
 void RtcServer::expire(std::chrono::steady_clock::time_point now) {
-    std::vector<std::pair<std::uint64_t, std::string>> expired;
+    struct ExpiredEndpoint {
+        EndpointKey key;
+        std::string token;
+        std::uint64_t id = 0;
+    };
+    std::vector<ExpiredEndpoint> expired;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (const auto& [id, ep] : endpoints_) {
-            if (now - ep->last_seen > config_.idle_timeout) {
-                expired.emplace_back(id, ep->token);
+        for (auto it = endpoints_.begin(); it != endpoints_.end();) {
+            if (now - it->second->last_seen > config_.idle_timeout) {
+                expired.push_back(ExpiredEndpoint{it->first, it->second->token, it->second->id});
+                const auto ep = it->second;
+                it = endpoints_.erase(it);
+                detach_endpoint_locked(ep);
+            } else {
+                ++it;
             }
         }
     }
-    for (auto& [id, token] : expired) {
-        (void)grants_->revoke(token);
-        remove_endpoint(id);
+    for (const auto& item : expired) {
+        send_status(item.key, "TIMEOUT\n");
+        grants_->detach(item.token, item.id);
     }
 }
 
@@ -358,7 +426,9 @@ void RtcServer::flush_keepalives(std::chrono::steady_clock::time_point now) {
     std::vector<EndpointKey> targets;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (const auto& [id, ep] : endpoints_) targets.push_back(ep->key);
+        for (const auto& [key, ep] : endpoints_) {
+            if (ep->authorized) targets.push_back(key);
+        }
     }
     for (const auto& target : targets) send_status(target, "KEEPALIVE\n");
 }

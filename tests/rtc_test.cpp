@@ -8,9 +8,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -101,6 +104,20 @@ private:
     std::uint16_t port_ = 0;
     sockaddr_in dest_{};
 };
+
+// Receives the next non-KEEPALIVE message, ignoring periodic keepalives.
+bool recv_status(UdpPeer& peer, std::string& out, int timeout_ms = 300) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0) return false;
+        if (!peer.recv(out, static_cast<int>(left))) return false;
+        if (out == "KEEPALIVE\n") continue;
+        return true;
+    }
+}
 
 TEST(RtpPacketTest, ValidatesHeaderAndExtends) {
     const auto basic = make_rtp(96, 1234);
@@ -241,6 +258,479 @@ TEST(RtcServerTest, ExpiryClosesEndpoint) {
     listener.send("HELLO " + key + " short-tok listen\n");
     ASSERT_TRUE(listener.recv(reply));
     EXPECT_EQ(reply, "HELLO_DENIED\n");
+}
+
+TEST(RtcServerTest, DuplicateHelloIsIdempotent) {
+    auto grants = std::make_shared<GrantStore>();
+    RtcConfig cfg;
+    cfg.port = 0;
+    cfg.idle_timeout = 5000ms;
+    cfg.keepalive_interval = 3600s;
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started()) << server.start_error();
+
+    const std::string key = "__defaultVhost__/rtc/dup";
+    const auto expires = now_ms() + 60000;
+    ASSERT_TRUE(grants->register_grant("pub-dup", key, Purpose::kRtcPublish, expires));
+    ASSERT_TRUE(grants->register_grant("lis-dup", key, Purpose::kRtcListen, expires));
+
+    UdpPeer publisher, listener, outsider;
+    publisher.set_dest(server.port());
+    listener.set_dest(server.port());
+    outsider.set_dest(server.port());
+
+    std::string reply;
+    publisher.send("HELLO " + key + " pub-dup publish\n");
+    ASSERT_TRUE(recv_status(publisher, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    listener.send("HELLO " + key + " lis-dup listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+
+    const auto rtp = make_rtp(96, 7);
+    const std::string packet(reinterpret_cast<const char*>(rtp.data()), rtp.size());
+    publisher.send(packet);
+    std::string forwarded;
+    ASSERT_TRUE(recv_status(listener, forwarded));
+    EXPECT_EQ(forwarded, packet);
+
+    // Duplicate HELLO with identical parameters is idempotent.
+    publisher.send("HELLO " + key + " pub-dup publish\n");
+    ASSERT_TRUE(recv_status(publisher, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    listener.send("HELLO " + key + " lis-dup listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+
+    RtcState st = server.state(key);
+    EXPECT_EQ(st.publishers, 1u);
+    EXPECT_EQ(st.subscribers, 1u);
+    EXPECT_EQ(st.generation, 1u);
+    EXPECT_EQ(st.rtp_packets, 1u);
+    EXPECT_EQ(server.endpoint_count(), 2u);
+
+    // One packet is forwarded exactly once after duplicate HELLO.
+    publisher.send(packet);
+    ASSERT_TRUE(recv_status(listener, forwarded));
+    EXPECT_EQ(forwarded, packet);
+    EXPECT_FALSE(recv_status(listener, reply, 150));
+    EXPECT_FALSE(recv_status(outsider, reply, 100));
+
+    // Same address with different parameters is still denied.
+    listener.send("HELLO " + key + " pub-dup listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_DENIED\n");
+    st = server.state(key);
+    EXPECT_EQ(st.publishers, 1u);
+    EXPECT_EQ(st.subscribers, 1u);
+}
+
+TEST(RtcServerTest, PublishConflictTakesOverGeneration) {
+    auto grants = std::make_shared<GrantStore>();
+    RtcConfig cfg;
+    cfg.port = 0;
+    cfg.idle_timeout = 5000ms;
+    cfg.keepalive_interval = 3600s;
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started()) << server.start_error();
+
+    const std::string key = "__defaultVhost__/rtc/takeover";
+    const auto expires = now_ms() + 60000;
+    ASSERT_TRUE(grants->register_grant("pub-one", key, Purpose::kRtcPublish, expires));
+    ASSERT_TRUE(grants->register_grant("pub-two", key, Purpose::kRtcPublish, expires));
+    ASSERT_TRUE(grants->register_grant("lis-one", key, Purpose::kRtcListen, expires));
+
+    UdpPeer p1, p2, listener;
+    for (auto* peer : {&p1, &p2, &listener}) peer->set_dest(server.port());
+
+    std::string reply;
+    p1.send("HELLO " + key + " pub-one publish\n");
+    ASSERT_TRUE(recv_status(p1, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    listener.send("HELLO " + key + " lis-one listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+
+    const auto first = make_rtp(96, 100, {1, 1, 1, 1});
+    p1.send(std::string(reinterpret_cast<const char*>(first.data()), first.size()));
+    std::string forwarded;
+    ASSERT_TRUE(recv_status(listener, forwarded));
+    EXPECT_EQ(forwarded, std::string(reinterpret_cast<const char*>(first.data()), first.size()));
+    EXPECT_EQ(server.state(key).rtp_packets, 1u);
+    EXPECT_EQ(server.state(key).generation, 1u);
+
+    // Another address with a valid rtc_publish ticket takes over the stream.
+    p2.send("HELLO " + key + " pub-two publish\n");
+    ASSERT_TRUE(recv_status(p2, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    RtcState st = server.state(key);
+    EXPECT_EQ(st.publishers, 1u);
+    EXPECT_EQ(st.subscribers, 1u);
+    EXPECT_EQ(st.generation, 2u);
+    EXPECT_EQ(st.rtp_packets, 0u);
+    EXPECT_EQ(server.endpoint_count(), 2u);
+
+    // Old publisher's RTP is dropped; new publisher's RTP is forwarded.
+    const auto stale = make_rtp(96, 200, {2, 2, 2, 2});
+    p1.send(std::string(reinterpret_cast<const char*>(stale.data()), stale.size()));
+    EXPECT_FALSE(recv_status(listener, reply, 150));
+    const auto second = make_rtp(96, 300, {3, 3, 3, 3});
+    p2.send(std::string(reinterpret_cast<const char*>(second.data()), second.size()));
+    ASSERT_TRUE(recv_status(listener, forwarded));
+    EXPECT_EQ(forwarded, std::string(reinterpret_cast<const char*>(second.data()), second.size()));
+    EXPECT_EQ(server.state(key).rtp_packets, 1u);
+
+    // The displaced publisher's ticket was not revoked: it can take over again.
+    p1.send("HELLO " + key + " pub-one publish\n");
+    ASSERT_TRUE(recv_status(p1, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    EXPECT_EQ(server.state(key).generation, 3u);
+    p2.send(std::string(reinterpret_cast<const char*>(second.data()), second.size()));
+    EXPECT_FALSE(recv_status(listener, reply, 150));
+}
+
+TEST(RtcServerTest, KeepalivePingIdleTimeoutSeparateFromTicketExpiry) {
+    auto grants = std::make_shared<GrantStore>();
+    RtcConfig cfg;
+    cfg.port = 0;
+    cfg.idle_timeout = 600ms;
+    cfg.keepalive_interval = 60ms;
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started()) << server.start_error();
+
+    const std::string key = "__defaultVhost__/rtc/keepalive";
+    ASSERT_TRUE(grants->register_grant("lis-keep", key, Purpose::kRtcListen, now_ms() + 60000));
+
+    UdpPeer listener, unknown;
+    listener.set_dest(server.port());
+    unknown.set_dest(server.port());
+
+    std::string reply;
+    listener.send("HELLO " + key + " lis-keep listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+
+    // Periodic server keepalive arrives.
+    ASSERT_TRUE(listener.recv(reply, 400));
+    EXPECT_EQ(reply, "KEEPALIVE\n");
+
+    // Unknown address PING is silently dropped.
+    unknown.send("PING\n");
+    EXPECT_FALSE(recv_status(unknown, reply, 100));
+
+    // PING refreshes liveness and gets PONG; stay alive longer than idle_timeout.
+    for (int i = 0; i < 7; ++i) {
+        std::this_thread::sleep_for(100ms);
+        listener.send("PING\n");
+        ASSERT_TRUE(recv_status(listener, reply, 400));
+        EXPECT_EQ(reply, "PONG\n");
+        EXPECT_EQ(server.state(key).subscribers, 1u);
+    }
+
+    // Stop sending: endpoint times out, ticket stays valid, TIMEOUT is sent once.
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (server.state(key).subscribers != 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+    }
+    EXPECT_EQ(server.state(key).subscribers, 0u);
+    EXPECT_EQ(server.endpoint_count(), 0u);
+    bool saw_timeout = false;
+    for (int i = 0; i < 20 && !saw_timeout; ++i) {
+        std::string msg;
+        if (!listener.recv(msg, 100)) break;
+        if (msg == "TIMEOUT\n") saw_timeout = true;
+    }
+    EXPECT_TRUE(saw_timeout);
+
+    // Same ticket can re-HELLO because idle timeout did not revoke it.
+    listener.send("HELLO " + key + " lis-keep listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    EXPECT_EQ(server.state(key).subscribers, 1u);
+
+    // Ticket expiry still removes the endpoint and denies reuse.
+    const std::string expiry_key = "__defaultVhost__/rtc/expiry";
+    ASSERT_TRUE(grants->register_grant("short-tok", expiry_key, Purpose::kRtcListen,
+                                       now_ms() + 250));
+    UdpPeer short_peer;
+    short_peer.set_dest(server.port());
+    short_peer.send("HELLO " + expiry_key + " short-tok listen\n");
+    ASSERT_TRUE(recv_status(short_peer, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    EXPECT_EQ(server.state(expiry_key).subscribers, 1u);
+    const auto expiry_deadline = std::chrono::steady_clock::now() + 3s;
+    while (server.state(expiry_key).subscribers != 0 &&
+           std::chrono::steady_clock::now() < expiry_deadline) {
+        std::this_thread::sleep_for(20ms);
+    }
+    EXPECT_EQ(server.state(expiry_key).subscribers, 0u);
+    short_peer.send("HELLO " + expiry_key + " short-tok listen\n");
+    ASSERT_TRUE(recv_status(short_peer, reply));
+    EXPECT_EQ(reply, "HELLO_DENIED\n");
+}
+
+TEST(RtcServerTest, RevokeDuringAuthorizeLeavesNoEndpoint) {
+    auto grants = std::make_shared<GrantStore>();
+    RtcConfig cfg;
+    cfg.port = 0;
+    cfg.idle_timeout = 60000ms;
+    cfg.keepalive_interval = 3600s;
+    std::atomic<int> hook_calls{0};
+    std::mutex hook_mutex;
+    std::string hook_token;
+    cfg.after_authorize = [&] {
+        hook_calls.fetch_add(1);
+        std::string token_copy;
+        {
+            std::lock_guard<std::mutex> lock(hook_mutex);
+            token_copy = hook_token;
+        }
+        if (!token_copy.empty()) grants->revoke(token_copy);
+    };
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started()) << server.start_error();
+
+    const std::string key = "__defaultVhost__/rtc/race";
+    UdpPeer publisher, listener;
+    publisher.set_dest(server.port());
+    listener.set_dest(server.port());
+
+    // Revoke arrives after authorize succeeded but before activation.
+    {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        hook_token = "pub-race";
+    }
+    ASSERT_TRUE(grants->register_grant("pub-race", key, Purpose::kRtcPublish, now_ms() + 60000));
+    publisher.send("HELLO " + key + " pub-race publish\n");
+    std::string reply;
+    ASSERT_TRUE(recv_status(publisher, reply));
+    EXPECT_EQ(reply, "HELLO_DENIED\n");
+    EXPECT_EQ(hook_calls.load(), 1);
+    EXPECT_EQ(server.endpoint_count(), 0u);
+    EXPECT_EQ(server.state(key).publishers, 0u);
+    publisher.send("PING\n");
+    EXPECT_FALSE(recv_status(publisher, reply, 100));
+
+    {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        hook_token = "lis-race";
+    }
+    ASSERT_TRUE(grants->register_grant("lis-race", key, Purpose::kRtcListen, now_ms() + 60000));
+    listener.send("HELLO " + key + " lis-race listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_DENIED\n");
+    EXPECT_EQ(server.endpoint_count(), 0u);
+    EXPECT_EQ(server.state(key).subscribers, 0u);
+
+    // Without the racing revoke, registration works and revoke stops forwarding.
+    {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        hook_token.clear();
+    }
+    ASSERT_TRUE(grants->register_grant("pub-ok", key, Purpose::kRtcPublish, now_ms() + 60000));
+    ASSERT_TRUE(grants->register_grant("lis-ok", key, Purpose::kRtcListen, now_ms() + 60000));
+    publisher.send("HELLO " + key + " pub-ok publish\n");
+    ASSERT_TRUE(recv_status(publisher, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    listener.send("HELLO " + key + " lis-ok listen\n");
+    ASSERT_TRUE(recv_status(listener, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    const auto rtp = make_rtp(96, 55);
+    const std::string packet(reinterpret_cast<const char*>(rtp.data()), rtp.size());
+    publisher.send(packet);
+    std::string forwarded;
+    ASSERT_TRUE(recv_status(listener, forwarded));
+    EXPECT_EQ(forwarded, packet);
+    EXPECT_EQ(grants->revoke("lis-ok"), 1u);
+    publisher.send(packet);
+    EXPECT_FALSE(recv_status(listener, reply, 150));
+    EXPECT_EQ(server.state(key).subscribers, 0u);
+    EXPECT_EQ(grants->revoke("pub-ok"), 1u);
+    EXPECT_EQ(server.endpoint_count(), 0u);
+    EXPECT_EQ(server.stream_count(), 0u);
+}
+
+TEST(RtcServerTest, MultiStreamSharedTicketAndSingleEndpointCleanup) {
+    auto grants = std::make_shared<GrantStore>();
+    RtcConfig cfg;
+    cfg.port = 0;
+    cfg.idle_timeout = 600ms;
+    cfg.keepalive_interval = 3600s;
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started()) << server.start_error();
+
+    const std::string k1 = "__defaultVhost__/rtc/stream1";
+    const std::string k2 = "__defaultVhost__/rtc/stream2";
+    const auto expires = now_ms() + 60000;
+    ASSERT_TRUE(grants->register_grant("k1-pub", k1, Purpose::kRtcPublish, expires));
+    ASSERT_TRUE(grants->register_grant("k1-lis", k1, Purpose::kRtcListen, expires));
+    ASSERT_TRUE(grants->register_grant("k2-pub", k2, Purpose::kRtcPublish, expires));
+    ASSERT_TRUE(grants->register_grant("k2-pub2", k2, Purpose::kRtcPublish, expires));
+    ASSERT_TRUE(grants->register_grant("k2-lis", k2, Purpose::kRtcListen, expires));
+
+    UdpPeer p1, l1, l2, p2, p2b, l3;
+    for (auto* peer : {&p1, &l1, &l2, &p2, &p2b, &l3}) peer->set_dest(server.port());
+
+    auto hello = [&](UdpPeer& peer, const std::string& key, const std::string& token,
+                     const char* role) {
+        peer.send("HELLO " + key + " " + token + " " + role + "\n");
+        std::string out;
+        EXPECT_TRUE(recv_status(peer, out)) << "no HELLO reply for " << token;
+        EXPECT_EQ(out, "HELLO_OK\n") << token;
+    };
+    hello(p1, k1, "k1-pub", "publish");
+    hello(l1, k1, "k1-lis", "listen");
+    hello(l2, k1, "k1-lis", "listen");  // shared listen ticket from another address
+    hello(p2, k2, "k2-pub", "publish");
+    hello(l3, k2, "k2-lis", "listen");
+
+    EXPECT_EQ(server.state(k1).publishers, 1u);
+    EXPECT_EQ(server.state(k1).subscribers, 2u);
+    EXPECT_EQ(server.state(k2).subscribers, 1u);
+
+    const auto rtp1 = make_rtp(96, 11, {9, 9, 9, 9});
+    const auto rtp2 = make_rtp(96, 22, {8, 8, 8, 8});
+    const std::string packet1(reinterpret_cast<const char*>(rtp1.data()), rtp1.size());
+    const std::string packet2(reinterpret_cast<const char*>(rtp2.data()), rtp2.size());
+    p1.send(packet1);
+    std::string got;
+    ASSERT_TRUE(recv_status(l1, got));
+    EXPECT_EQ(got, packet1);
+    ASSERT_TRUE(recv_status(l2, got));
+    EXPECT_EQ(got, packet1);
+    EXPECT_FALSE(recv_status(l3, got, 120));
+    p2.send(packet2);
+    ASSERT_TRUE(recv_status(l3, got));
+    EXPECT_EQ(got, packet2);
+    EXPECT_FALSE(recv_status(l1, got, 120));
+
+    // L1 goes idle while L2 and the other endpoints keep pinging with the shared ticket.
+    std::string reply;
+    for (int i = 0; i < 7; ++i) {
+        std::this_thread::sleep_for(100ms);
+        for (auto* peer : {&l2, &p1, &p2, &l3}) {
+            peer->send("PING\n");
+            ASSERT_TRUE(recv_status(*peer, reply, 400));
+            EXPECT_EQ(reply, "PONG\n");
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (server.state(k1).subscribers != 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+    }
+    EXPECT_EQ(server.state(k1).subscribers, 1u);
+    ASSERT_TRUE(recv_status(l1, reply, 400));
+    EXPECT_EQ(reply, "TIMEOUT\n");
+
+    // The shared ticket was detached, not revoked: L1 can re-HELLO with it.
+    l1.send("HELLO " + k1 + " k1-lis listen\n");
+    ASSERT_TRUE(recv_status(l1, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    EXPECT_EQ(server.state(k1).subscribers, 2u);
+    p1.send(packet1);
+    ASSERT_TRUE(recv_status(l1, got));
+    ASSERT_TRUE(recv_status(l2, got));
+
+    // Revoking the shared ticket removes both listeners; K2 is unaffected.
+    EXPECT_EQ(grants->revoke("k1-lis"), 2u);
+    p1.send(packet1);
+    EXPECT_FALSE(recv_status(l1, reply, 120));
+    EXPECT_FALSE(recv_status(l2, reply, 120));
+    EXPECT_EQ(server.state(k1).subscribers, 0u);
+    p2.send(packet2);
+    ASSERT_TRUE(recv_status(l3, got));
+    EXPECT_EQ(server.state(k2).publishers, 1u);
+    EXPECT_EQ(server.state(k2).subscribers, 1u);
+
+    // Replacing K2's publisher affects only K2; L3 keeps receiving the new generation.
+    const auto k2_generation = server.state(k2).generation;
+    hello(p2b, k2, "k2-pub2", "publish");
+    EXPECT_GT(server.state(k2).generation, k2_generation);
+    p2.send(packet2);
+    EXPECT_FALSE(recv_status(l3, reply, 120));
+    p2b.send(packet2);
+    ASSERT_TRUE(recv_status(l3, got));
+    EXPECT_EQ(got, packet2);
+}
+
+TEST(RtcServerTest, StreamStateCleanupLongRunAndEndpointCapacity) {
+    auto grants = std::make_shared<GrantStore>();
+    RtcConfig cfg;
+    cfg.port = 0;
+    cfg.idle_timeout = 500ms;
+    cfg.keepalive_interval = 3600s;
+    cfg.max_endpoints = 2;
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started()) << server.start_error();
+
+    std::uint64_t max_generation = 0;
+    for (int round = 0; round < 12; ++round) {
+        const std::string key = "__defaultVhost__/rtc/round" + std::to_string(round);
+        const std::string pub = "pub-" + std::to_string(round);
+        const std::string lis = "lis-" + std::to_string(round);
+        const auto expires = now_ms() + 60000;
+        ASSERT_TRUE(grants->register_grant(pub, key, Purpose::kRtcPublish, expires));
+        ASSERT_TRUE(grants->register_grant(lis, key, Purpose::kRtcListen, expires));
+
+        UdpPeer publisher, listener;
+        publisher.set_dest(server.port());
+        listener.set_dest(server.port());
+        std::string reply;
+        publisher.send("HELLO " + key + " " + pub + " publish\n");
+        ASSERT_TRUE(recv_status(publisher, reply));
+        ASSERT_EQ(reply, "HELLO_OK\n");
+        listener.send("HELLO " + key + " " + lis + " listen\n");
+        ASSERT_TRUE(recv_status(listener, reply));
+        ASSERT_EQ(reply, "HELLO_OK\n");
+
+        // Capacity is full with these two endpoints; duplicate HELLO does not add one.
+        UdpPeer extra;
+        extra.set_dest(server.port());
+        extra.send("HELLO " + key + " " + lis + " listen\n");
+        ASSERT_TRUE(recv_status(extra, reply));
+        EXPECT_EQ(reply, "HELLO_DENIED\n");
+        publisher.send("HELLO " + key + " " + pub + " publish\n");
+        ASSERT_TRUE(recv_status(publisher, reply));
+        EXPECT_EQ(reply, "HELLO_OK\n");
+
+        const auto rtp = make_rtp(96, static_cast<std::uint32_t>(round + 1));
+        const std::string packet(reinterpret_cast<const char*>(rtp.data()), rtp.size());
+        publisher.send(packet);
+        std::string forwarded;
+        ASSERT_TRUE(recv_status(listener, forwarded));
+        EXPECT_EQ(forwarded, packet);
+        max_generation = std::max(max_generation, server.state(key).generation);
+
+        if (round % 3 == 0) {
+            // Idle timeout removes both endpoints and clears the stream state.
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            while (server.endpoint_count() != 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(20ms);
+            }
+        } else {
+            ASSERT_EQ(grants->revoke(lis), 1u);
+            ASSERT_EQ(grants->revoke(pub), 1u);
+        }
+        EXPECT_EQ(server.endpoint_count(), 0u);
+        EXPECT_EQ(server.stream_count(), 0u);
+        const RtcState st = server.state(key);
+        EXPECT_EQ(st.publishers, 0u);
+        EXPECT_EQ(st.subscribers, 0u);
+        EXPECT_EQ(st.rtp_packets, 0u);
+        EXPECT_EQ(st.generation, 0u);
+        EXPECT_FALSE(st.receiving);
+    }
+
+    // New publishers keep getting a strictly larger, non-reused generation.
+    const std::string key = "__defaultVhost__/rtc/final";
+    ASSERT_TRUE(grants->register_grant("final-pub", key, Purpose::kRtcPublish, now_ms() + 60000));
+    UdpPeer publisher;
+    publisher.set_dest(server.port());
+    std::string reply;
+    publisher.send("HELLO " + key + " final-pub publish\n");
+    ASSERT_TRUE(recv_status(publisher, reply));
+    EXPECT_EQ(reply, "HELLO_OK\n");
+    EXPECT_GT(server.state(key).generation, max_generation);
 }
 
 }  // namespace

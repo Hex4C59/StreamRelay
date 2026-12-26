@@ -57,6 +57,7 @@ cmake --build build/server --parallel 4
 | `--control-port` | 1 至 65535，仅回环监听，须与 `--control-token` 同时提供 | 无（关闭媒体鉴权） |
 | `--control-token` | 非空字符串，也可由 `STREAMRELAY_CONTROL_TOKEN` 提供 | 无（关闭媒体鉴权） |
 | `--rtc-port` | 0 至 65535，0 自动分配；须与 `--control-port` / `--control-token` 同时提供，UDP 监听与 `--listen` 同地址 | 无（关闭 RTC） |
+| `--rtc-idle-timeout-ms` | 1 至 3600000，仅可与 `--rtc-port` 同时使用（RTC 端点空闲超时毫秒） | 30000 |
 | `--origin-relay-token` | 非空不透明票据（仅 `--role edge` 可用，由 Origin 以 `purpose=relay` 登记） | 无（回源不带凭据） |
 
 启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据（`?token=...` 查询参数，不参与流键规范化），Edge 回源 HTTP-FLV 可使用 `relay` 票据（`X-Relay-Token` 请求头，见下文“鉴权模式下的 Origin–Edge 回源”一节）。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
@@ -85,7 +86,9 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 
 ### 最小 RTP/SFU 转发（可选）
 
-提供 `--control-port` / `--control-token` 与 `--rtc-port <port>` 后，StreamRelay 额外监听 `--listen` 地址上的 UDP 端口，并在 `READY` 行追加 `rtc.udp://<host>:<port>`。RTC 入口沿用控制面票据：先向 UDP 端口发送 `HELLO <stream_key> <token> publish|listen\n`，分别对应 `purpose=rtc_publish` 与 `purpose=rtc_listen`，成功返回 `HELLO_OK\n`，校验失败返回 `HELLO_DENIED\n` 或静默丢弃；票据用途与 `publish` / `watch` / `relay` 严格隔离。之后发布端发送 RFC 3550 RTP 包（版本 2，PT 96 H.264 / PT 97 AAC），StreamRelay 原样扇出给同 `stream_key` 的已授权订阅端，不做 ICE/DTLS/SRTP/SDP、混流或转码。撤销或到期票据会立即清除对应端点；`GET /control/v1/rtc/sessions?stream_key=...` 返回 `publishers`、`subscribers`、`receiving`、`generation`、`rtp_packets`、`dropped`。测试对端见 `tools/rtc_peer.py`，规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录见[归档变更](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)。
+提供 `--control-port` / `--control-token` 与 `--rtc-port <port>` 后，StreamRelay 额外监听 `--listen` 地址上的 UDP 端口，并在 `READY` 行追加 `rtc.udp://<host>:<port>`。RTC 入口沿用控制面票据：先向 UDP 端口发送 `HELLO <stream_key> <token> publish|listen\n`，分别对应 `purpose=rtc_publish` 与 `purpose=rtc_listen`，成功返回 `HELLO_OK\n`，校验失败返回 `HELLO_DENIED\n` 或静默丢弃；票据用途与 `publish` / `watch` / `relay` 严格隔离。同一地址重复发送相同参数的 `HELLO` 幂等返回 `HELLO_OK\n`（不新增会话、不重复扇出），参数不同仍 `HELLO_DENIED\n`；另一地址以有效 `rtc_publish` 票据 `HELLO` 会接管同流键，旧发布端点立即移除，`generation` 递增、计数归零，旧票据不撤销。之后发布端发送 RFC 3550 RTP 包（版本 2，PT 96 H.264 / PT 97 AAC），StreamRelay 原样扇出给同 `stream_key` 的已授权订阅端，不做 ICE/DTLS/SRTP/SDP、混流或转码。
+
+服务端按 `keepalive_interval`（默认 1 秒）向活动端点发送 `KEEPALIVE\n`；已登记端点发送 `PING\n` 刷新活跃并收到 `PONG\n`（未知地址静默丢弃）。超过 `--rtc-idle-timeout-ms`（默认 30000）未活跃的端点被移除并尽力收到一次 `TIMEOUT\n`，其票据不被撤销，可原票据重新 `HELLO`；票据撤销或自身到期则立即清除对应端点，旧票据 `HELLO` 得到 `HELLO_DENIED\n`。`GET /control/v1/rtc/sessions?stream_key=...` 返回 `publishers`、`subscribers`、`receiving`、`generation`、`rtp_packets`、`dropped`；无活动端点的流状态归零。测试对端见 `tools/rtc_peer.py`（`--ping-interval-ms` 发送 `PING` 保活）。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录分为[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)与[会话和撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)。
 
 ```sh
 ./build/debug/streamrelay --rtmp --http-port 8080 \
@@ -184,12 +187,15 @@ curl -X POST -H 'X-Control-Token: origin-ctl-secret' \
 
 预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle`、`access_process_lifecycle`、`listen_address_lifecycle` 和 `auth_relay_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py ./build/debug/streamrelay -v`、`python3 tests/access_process_test.py ./build/debug/streamrelay -v`、`python3 tests/listen_address_test.py ./build/debug/streamrelay -v` 与 `python3 tests/auth_relay_process_test.py ./build/debug/streamrelay -v` 单独执行）。
 
+RTC 回归包括 `rtc_tests` 的 RTP 解析和会话单元测试，以及 `rtc_process_lifecycle` 的真实 UDP 进程测试。可用 `ctest --preset debug -R '^(RtpPacketTest\.|RtcServerTest\.|rtc_process_lifecycle$)'` 单独运行，不需要启动 LiveMesh。
+
 ## 目录与能力
 
 | 模块 | 当前职责或计划 |
 | --- | --- |
 | `src/main.cpp`、`src/net/` | 启动参数（Origin/Edge）、信号、单/双监听主从 Reactor、非阻塞连接、`sendmsg` 分散写队列、跨线程代次安全投递与限时停机 |
 | `src/access/` | 可选媒体鉴权票据存储、连接登记、主动断流与回环控制接口 |
+| `src/rtc/` | 可选 UDP 端点登记、发布接管、空闲清理与同流键 RTP 原样转发；测试对端见 `tools/rtc_peer.py` |
 | `src/protocol/rtmp/` | 已实现简单握手、Chunk/扩展时间戳、AMF0、推流信令、规范化流键与单发布者互斥 |
 | `src/media/` | 已实现统一只读 MediaPacket、有界分级内存池、H.264/AAC 解包、有界 GOP 缓存、热流中途订阅、非阻塞冷流等待与慢读高低水位/GOP 跳帧恢复 |
 | `src/protocol/flv/` | 已实现 HTTP/1.1 Chunked 封装与客户端解封装、零拷贝 FLV Tag/PreviousTagSize 分散写、统一 HTTP 播放路由与慢读恢复/硬上限隔离 |

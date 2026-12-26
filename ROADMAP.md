@@ -2,7 +2,7 @@
 
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
-**当前进度（2026-12-25）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立路线图 M0–M3 全部收官。
+**当前进度（2026-12-26）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立路线图 M0–M3 全部收官。
 
 **编号约定**　M 表示 Milestone（里程碑），M1.1 是 M1 的第一个子里程碑。两个项目独立编号，跨项目引用时写明项目名，例如 `LiveMesh M2.6b` 和 `StreamRelay M1.1`。
 
@@ -28,7 +28,9 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 **补充变更（2026-12-25 已验收并归档）**　`add-rtp-sfu-forwarding` 在 `--control-port` / `--control-token` 与 `--rtc-port` 同时配置时提供最小 RTP/SFU 转发（`HELLO` 票据绑定、PT 96/97 原样扇出、`/control/v1/rtc/sessions` 状态查询、撤销与到期断流）；Linux 四套预设 CTest 各 99/99 通过，并与 LiveMesh 完成真实麦位授权与 RTP 转发联调。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录见[归档变更](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)，不含 ICE/DTLS/SRTP/SDP、混流或转码；RTC 长时容量与多实例部署未验证。
 
-**后续补充变更（2026-12-25 已验收并归档）**　`add-configurable-listen-address`（`--listen` 监听地址、IP/localhost 归一 `__defaultVhost__`、Host 头严格校验，[归档记录](openspec/changes/archive/2026-12-25-add-configurable-listen-address/tasks.md)）与 `add-authenticated-origin-relay`（`relay` 回源票据、`X-Relay-Token`、Edge `--origin-relay-token`、401/403 冷却防打源与冷流结束响应修复，[归档记录](openspec/changes/archive/2026-12-25-add-authenticated-origin-relay/tasks.md)）已于 2026-12-25 验收并同步正式规格，四套 Linux 预设全量 CTest 各 94/94 通过，独立 Release 进程测试全过；本地改动未提交，验收不包含跨物理机部署与 TLS 加密回源。
+**后续补充变更（2026-12-25 已验收并归档）**　`add-configurable-listen-address`（`--listen` 监听地址、IP/localhost 归一 `__defaultVhost__`、Host 头严格校验，[归档记录](openspec/changes/archive/2026-12-25-add-configurable-listen-address/tasks.md)）与 `add-authenticated-origin-relay`（`relay` 回源票据、`X-Relay-Token`、Edge `--origin-relay-token`、401/403 冷却防打源与冷流结束响应修复，[归档记录](openspec/changes/archive/2026-12-25-add-authenticated-origin-relay/tasks.md)）已于 2026-12-25 验收并同步正式规格，四套 Linux 预设全量 CTest 各 94/94 通过，独立 Release 进程测试全过；验收不包含跨物理机部署与 TLS 加密回源。
+
+**补充变更（2026-12-26 已验收并归档）**　`harden-rtc-session-reliability` 对应 LiveMesh C4.0 的 StreamRelay 侧：按地址索引端点、重复 `HELLO` 幂等、同流键发布接管、`PING`/`PONG`/`TIMEOUT` 保活与空闲 `detach`、登记与撤权并发窗口、空流状态清理与 `--rtc-idle-timeout-ms`；Linux 四套预设 CTest 各 105/105 通过，并与 LiveMesh 适配器变更完成真实进程联调。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录见[归档变更](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)。
 
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
@@ -111,11 +113,11 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### RTC 后续计划与 LiveMesh C4 联调
 
-[已验收的最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)覆盖 UDP 票据绑定与同流键 RTP 原样转发。以下是待确认的媒体侧工作，编号引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)，不是 StreamRelay 的里程碑或验收结论。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
+[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)和[会话与撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)均已验收。下表引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)的编号，C4.0 之后的媒体侧工作仍属计划。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
 
 | 对应阶段 | StreamRelay 侧计划与验证重点 |
 | --- | --- |
-| LiveMesh C4.0（优先） | 完善 UDP 端点索引、重复 HELLO、保活与空闲清理，区分端点超时和票据失效。验证同键发布冲突、登记与撤权并发、旧代次清理、多流多订阅及长时间运行；重复接入不重复扇出，单端清理不误停其他端 |
+| LiveMesh C4.0（已验收，2026-12-26） | 完善 UDP 端点索引、重复 HELLO、保活与空闲清理，区分端点超时和票据失效。验证同键发布冲突、登记与撤权并发、旧代次清理、多流多订阅及长时间运行；重复接入不重复扇出，单端清理不误停其他端 |
 | LiveMesh C4.1～C4.2 | 核对 PT 96/97、数据报上限和端点接入约定。以独立样本验证 RTP 原样转发，再与两个 Windows 客户端联调；包计数不能替代远端解码、首帧和声音证据 |
 | LiveMesh C4.3 | 约定 RTCP SR/RR、NACK、PLI 的反馈路径、重传责任和资源上限。验证弱网下反馈送到对应发布端，其他流不受影响 |
 | LiveMesh C4.4～C4.6 | 按流键和独立票据验证多发布流、多订阅端、单端撤权及批量清理。四端联调记录转发量、丢包、资源占用和恢复用时；不把 HTTP-FLV 容量结论套用到 RTC |

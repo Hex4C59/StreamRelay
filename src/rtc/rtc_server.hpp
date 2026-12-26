@@ -26,6 +26,14 @@ struct EndpointKey {
     }
 };
 
+struct EndpointKeyHash {
+    std::size_t operator()(const EndpointKey& key) const noexcept {
+        const std::uint64_t combined =
+            (static_cast<std::uint64_t>(key.address) << 16) | static_cast<std::uint64_t>(key.port);
+        return std::hash<std::uint64_t>{}(combined);
+    }
+};
+
 struct RtcConfig {
     std::uint16_t port = 0;
     std::string listen_address = "127.0.0.1";
@@ -33,6 +41,9 @@ struct RtcConfig {
     std::chrono::milliseconds keepalive_interval{1000};
     std::size_t max_datagram_bytes = 1500;
     std::size_t max_endpoints = 4096;
+    // Test-only seam invoked on the RTC thread between GrantStore::authorize and
+    // endpoint activation. Production leaves it empty.
+    std::function<void()> after_authorize;
 };
 
 struct RtcState {
@@ -58,6 +69,8 @@ public:
     const std::string& start_error() const { return start_error_; }
     std::uint16_t port() const { return port_; }
     RtcState state(const std::string& stream_key) const;
+    std::size_t endpoint_count() const;
+    std::size_t stream_count() const;
     void stop();
 
 private:
@@ -73,7 +86,9 @@ private:
                       const EndpointKey& from);
     void handle_rtp(const std::uint8_t* data, std::size_t size,
                     const std::shared_ptr<Endpoint>& sender);
-    void remove_endpoint(std::uint64_t id);
+    std::shared_ptr<Endpoint> remove_endpoint_locked(const EndpointKey& key, std::uint64_t id);
+    void remove_endpoint(std::uint64_t id, const EndpointKey& key);
+    void detach_endpoint_locked(const std::shared_ptr<Endpoint>& ep);
     void expire(std::chrono::steady_clock::time_point now);
     void flush_keepalives(std::chrono::steady_clock::time_point now);
     void publish_state_locked(const std::string& stream_key, const StreamState& stream);
@@ -89,7 +104,7 @@ private:
 
     mutable std::mutex state_mutex_;
     std::unordered_map<std::string, RtcState> state_snapshots_;
-    std::unordered_map<std::uint64_t, std::shared_ptr<Endpoint>> endpoints_;
+    std::unordered_map<EndpointKey, std::shared_ptr<Endpoint>, EndpointKeyHash> endpoints_;
     std::unordered_map<std::string, StreamState> streams_;
     std::atomic<std::uint64_t> next_endpoint_id_{1};
     std::uint64_t next_generation_ = 1;

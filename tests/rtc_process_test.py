@@ -96,6 +96,41 @@ def recv_rtp(sock, timeout=1.0):
     return sock.recv(2048)
 
 
+def recv_status(sock, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("no status reply")
+        sock.settimeout(remaining)
+        data = sock.recv(256)
+        if data == b"KEEPALIVE\n":
+            continue
+        return data
+
+
+def hello_ok(sock, stream_key, token, role):
+    sock.sendall(f"HELLO {stream_key} {token} {role}\n".encode())
+    return recv_status(sock, 1.0)
+
+
+def rtc_state(control_port, stream_key):
+    status, state = control(
+        control_port, "GET", "/control/v1/rtc/sessions?stream_key=" + urllib.parse.quote(stream_key))
+    if status != 200:
+        raise AssertionError(f"unexpected rtc state status {status}")
+    return state
+
+
+def wait_until(predicate, timeout=3.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
 class RtcProcessTest(unittest.TestCase):
     def test_hello_auth_fanout_revoke_and_redaction(self):
         control_port = 1988
@@ -180,6 +215,151 @@ class RtcProcessTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             logs = proc.stdout.read() + proc.stderr.read()
             self.assertNotIn(b"READY", logs)
+
+    def test_idle_timeout_option_validation(self):
+        invalid = (
+            ("--rtmp", "--port", "0", "--http-port", "0", "--control-port", "1990",
+             "--control-token", SECRET, "--rtc-idle-timeout-ms", "500"),
+            ("--rtmp", "--port", "0", "--http-port", "0", "--control-port", "1990",
+             "--control-token", SECRET, "--rtc-port", "0", "--rtc-idle-timeout-ms", "0"),
+            ("--rtmp", "--port", "0", "--http-port", "0", "--control-port", "1990",
+             "--control-token", SECRET, "--rtc-port", "0", "--rtc-idle-timeout-ms", "3600001"),
+        )
+        for args in invalid:
+            with child(SERVER, *args) as proc:
+                proc.wait(timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                logs = proc.stdout.read() + proc.stderr.read()
+                self.assertNotIn(b"READY", logs)
+                self.assertNotIn(SECRET.encode(), logs)
+
+    def test_duplicate_hello_publish_takeover_ping_and_idle_timeout(self):
+        control_port = 1989
+        key = "__defaultVhost__/rtc/L2_A2"
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--control-port", str(control_port), "--control-token", SECRET,
+                   "--rtc-port", "0", "--rtc-idle-timeout-ms", "400") as proc:
+            _, _, rtc_port = ready(proc)
+            expires = int(time.time() * 1000) + 60000
+            self.assertEqual(register(control_port, TOKENS[0], key, "rtc_publish", expires)[0], 200)
+            self.assertEqual(register(control_port, TOKENS[4], key, "rtc_publish", expires)[0], 200)
+            self.assertEqual(register(control_port, TOKENS[1], key, "rtc_listen", expires)[0], 200)
+
+            p1, p2, listener, outsider = (open_peer(rtc_port) for _ in range(4))
+            try:
+                packet = rtp_packet()
+                self.assertEqual(hello_ok(p1, key, TOKENS[0], "publish"), b"HELLO_OK\n")
+                self.assertEqual(hello_ok(listener, key, TOKENS[1], "listen"), b"HELLO_OK\n")
+                p1.sendall(packet)
+                self.assertEqual(recv_rtp(listener), packet)
+
+                # Duplicate HELLO is idempotent and does not duplicate fan-out.
+                self.assertEqual(hello_ok(p1, key, TOKENS[0], "publish"), b"HELLO_OK\n")
+                self.assertEqual(hello_ok(listener, key, TOKENS[1], "listen"), b"HELLO_OK\n")
+                state = rtc_state(control_port, key)
+                self.assertEqual((state["publishers"], state["subscribers"]), (1, 1))
+                self.assertEqual(state["generation"], 1)
+                self.assertEqual(state["rtp_packets"], 1)
+                p1.sendall(packet)
+                self.assertEqual(recv_rtp(listener), packet)
+                with self.assertRaises(socket.timeout):
+                    recv_rtp(listener, 0.25)
+                listener.sendall(f"HELLO {key} {TOKENS[0]} listen\n".encode())
+                self.assertEqual(recv_status(listener), b"HELLO_DENIED\n")
+
+                # Another address with a valid publish ticket takes over the stream.
+                self.assertEqual(hello_ok(p2, key, TOKENS[4], "publish"), b"HELLO_OK\n")
+                state = rtc_state(control_port, key)
+                self.assertEqual((state["publishers"], state["subscribers"]), (1, 1))
+                self.assertEqual(state["generation"], 2)
+                self.assertEqual(state["rtp_packets"], 0)
+                p1.sendall(packet)
+                with self.assertRaises(socket.timeout):
+                    recv_rtp(listener, 0.25)
+                p2.sendall(packet)
+                self.assertEqual(recv_rtp(listener), packet)
+
+                # PING refreshes liveness and gets PONG; removed and unknown peers get nothing.
+                listener.sendall(b"PING\n")
+                self.assertEqual(recv_status(listener), b"PONG\n")
+                for sock in (p1, outsider):
+                    sock.sendall(b"PING\n")
+                    with self.assertRaises(socket.timeout):
+                        recv_status(sock, 0.25)
+
+                # Idle timeout removes the endpoint without revoking the ticket.
+                self.assertTrue(wait_until(
+                    lambda: rtc_state(control_port, key)["subscribers"] == 0))
+                self.assertEqual(recv_status(listener, 1.0), b"TIMEOUT\n")
+                self.assertEqual(hello_ok(listener, key, TOKENS[1], "listen"), b"HELLO_OK\n")
+                self.assertEqual(rtc_state(control_port, key)["subscribers"], 1)
+            finally:
+                for sock in (p1, p2, listener, outsider):
+                    sock.close()
+            proc.kill()
+            proc.wait(timeout=5)
+            logs = proc.stdout.read() + proc.stderr.read()
+            for secret in ALL_SECRETS:
+                self.assertNotIn(secret.encode(), logs)
+
+    def test_multi_stream_isolation_and_state_cleanup(self):
+        control_port = 1991
+        k1 = "__defaultVhost__/rtc/M1"
+        k2 = "__defaultVhost__/rtc/M2"
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--control-port", str(control_port), "--control-token", SECRET,
+                   "--rtc-port", "0") as proc:
+            _, _, rtc_port = ready(proc)
+            expires = int(time.time() * 1000) + 60000
+            for token, key, purpose in (
+                    (TOKENS[0], k1, "rtc_publish"), (TOKENS[1], k1, "rtc_listen"),
+                    (TOKENS[4], k2, "rtc_publish"), (TOKENS[2], k2, "rtc_listen")):
+                self.assertEqual(register(control_port, token, key, purpose, expires)[0], 200)
+
+            p1, l1, p2, l2 = (open_peer(rtc_port) for _ in range(4))
+            try:
+                self.assertEqual(hello_ok(p1, k1, TOKENS[0], "publish"), b"HELLO_OK\n")
+                self.assertEqual(hello_ok(l1, k1, TOKENS[1], "listen"), b"HELLO_OK\n")
+                self.assertEqual(hello_ok(p2, k2, TOKENS[4], "publish"), b"HELLO_OK\n")
+                self.assertEqual(hello_ok(l2, k2, TOKENS[2], "listen"), b"HELLO_OK\n")
+                packet1 = rtp_packet(96, 111, 1)
+                packet2 = rtp_packet(97, 222, 2)
+                p1.sendall(packet1)
+                self.assertEqual(recv_rtp(l1), packet1)
+                with self.assertRaises(socket.timeout):
+                    recv_rtp(l2, 0.25)
+                p2.sendall(packet2)
+                self.assertEqual(recv_rtp(l2), packet2)
+                with self.assertRaises(socket.timeout):
+                    recv_rtp(l1, 0.25)
+
+                self.assertEqual(control(control_port, "POST", "/control/v1/grants/revoke",
+                                         {"token": TOKENS[1]})[0], 200)
+                p1.sendall(packet1)
+                with self.assertRaises(socket.timeout):
+                    recv_rtp(l1, 0.25)
+                p2.sendall(packet2)
+                self.assertEqual(recv_rtp(l2), packet2)
+                self.assertEqual(rtc_state(control_port, k1)["subscribers"], 0)
+                self.assertEqual(rtc_state(control_port, k2)["subscribers"], 1)
+
+                for token in (TOKENS[4], TOKENS[2], TOKENS[0]):
+                    self.assertEqual(control(control_port, "POST", "/control/v1/grants/revoke",
+                                             {"token": token})[0], 200)
+                for key in (k1, k2):
+                    state = rtc_state(control_port, key)
+                    self.assertEqual((state["publishers"], state["subscribers"]), (0, 0))
+                    self.assertEqual(state["rtp_packets"], 0)
+                    self.assertEqual(state["generation"], 0)
+                    self.assertFalse(state["receiving"])
+            finally:
+                for sock in (p1, l1, p2, l2):
+                    sock.close()
+            proc.kill()
+            proc.wait(timeout=5)
+            logs = proc.stdout.read() + proc.stderr.read()
+            for secret in ALL_SECRETS:
+                self.assertNotIn(secret.encode(), logs)
 
 
 if __name__ == "__main__":

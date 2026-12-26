@@ -1,0 +1,96 @@
+# Spec Delta: rtp-sfu-forwarding
+
+## MODIFIED Requirements
+
+### Requirement: 可选 RTC UDP 入口与配置
+
+StreamRelay SHALL 仅在同时提供 `--control-port`、`--control-token`（或环境变量）与 `--rtc-port <port>` 时监听 UDP 端口；未提供 `--rtc-port` 时保持原有行为且不监听 UDP。仅提供 `--rtc-port` 而缺少控制参数、端口非法或绑定失败 MUST 以配置错误非零退出且不输出 `READY`。`--rtc-idle-timeout-ms <ms>`（1 至 3600000，默认 30000）仅可与 `--rtc-port` 同时使用，单独提供或取值非法 MUST 以配置错误非零退出且不输出 `READY`。
+
+#### Scenario: AC-RTC-01 可选启用与配置边界
+- **GIVEN** StreamRelay 可执行文件与回环空闲端口
+- **WHEN** 以 `--rtmp --http-port 0 --control-port <p> --control-token <secret> --rtc-port <u> --rtc-idle-timeout-ms 500` 启动；再以 `--rtmp --rtc-port 0` 单独启动；再分别以缺少 `--rtc-port` 的 `--rtmp --control-port <p> --control-token <secret> --rtc-idle-timeout-ms 500` 与 `--rtmp --control-port <p> --control-token <secret> --rtc-port 0 --rtc-idle-timeout-ms 0` 启动
+- **THEN** 首个进程输出含 `rtc.udp://127.0.0.1:<实际端口>` 的 `READY` 行并响应控制接口；其余情况均以非零状态退出，输出不含 `READY`
+- **AND** 未传 `--rtc-port` 时既有 Rev 测试行为不变
+
+### Requirement: 撤销、到期与端点清理
+
+票据撤销或票据过期 MUST 通过登记时的 `post_task` 立即清理对应 UDP 会话；撤销 `rtc_publish` 停止该流键的扇出，撤销 `rtc_listen` 仅断开目标订阅端，旧端点再次 `HELLO` MUST 得到 `HELLO_DENIED\n`。空闲超时 MUST 只移除端点并 `detach` 票据，不得撤销票据；端点空闲与票据失效的区分见「端点保活与空闲超时」要求。
+
+#### Scenario: AC-RTC-04 撤销与到期断流
+- **GIVEN** 发布端与订阅端均已通过 `HELLO` 且正在转发 RTP
+- **WHEN** 控制接口先撤销订阅票据，再撤销发布票据；另以短有效期票据建立订阅并等待过期扫描
+- **THEN** 撤销订阅后仅该订阅端不再收到转发包，发布端与其他会话不受影响；撤销发布后端点被清除，旧票据重放得到 `HELLO_DENIED\n`
+- **AND** 到期票据的端点在扫描后从会话表移除，再用原票据 `HELLO` 得到 `HELLO_DENIED\n`
+- **AND** 撤销与票据过期清理不依赖端点空闲超时，空闲超时语义见 AC-RTC-09
+
+## ADDED Requirements
+
+### Requirement: UDP 端点索引与重复 HELLO 幂等
+
+RTC 服务 SHALL 按 `(ip, port)` 索引端点；已登记端点发送 `(stream_key, token, purpose)` 相同的 `HELLO` MUST 幂等返回 `HELLO_OK\n`，不新增端点或订阅记录、不改变代次与计数、不重复扇出、不额外占用 `max_endpoints`；同址参数不同的 `HELLO` MUST 返回 `HELLO_DENIED\n`。
+
+#### Scenario: AC-RTC-07 重复 HELLO 幂等且不重复扇出
+- **GIVEN** 同一流键已登记 `rtc_publish` 与 `rtc_listen` 票据，发布端 P 与订阅端 L 已通过 `HELLO` 且 P 正在转发 RTP，另有无关端点
+- **WHEN** L 从同一地址再次发送相同订阅 `HELLO`；P 从同一地址再次发送相同发布 `HELLO`；随后 L 从同一地址发送参数不同的 `HELLO`
+- **THEN** 两次重复的同参数 `HELLO` 均收到 `HELLO_OK\n`，`publishers=1`、`subscribers=1`、`generation` 不变；P 发送一个 RTP 包时 L 只收到一次，无关端点不收到
+- **AND** 参数不同的 `HELLO` 收到 `HELLO_DENIED\n`，会话与计数不变；重复 `HELLO` 不消耗 `max_endpoints`
+
+### Requirement: 同流键发布冲突与代次接管
+
+同一 `stream_key` 已有发布端时，另一地址以有效 `rtc_publish` 票据通过鉴权 MUST 接管该流：旧发布端点立即移除并停止计数与转发，`generation` 递增、`rtp_packets` 与 `dropped` 归零，订阅端继续接收新代次；旧票据 MUST NOT 被撤销。
+
+#### Scenario: AC-RTC-08 同键发布冲突与代次接管
+- **GIVEN** 流键 K 已有发布端 P1 与订阅端 L，P1 已转发并计入 `rtp_packets`
+- **WHEN** 另一地址以同一流键的有效 `rtc_publish` 票据发送发布 `HELLO`，随后 P1 与 P2 分别发送 RTP
+- **THEN** P2 收到 `HELLO_OK\n`；`publishers=1`，`generation` 大于原值，`rtp_packets` 从 0 重新计数；L 只收到 P2 的包且收不到 P1 的包，P1 不再收到 `KEEPALIVE\n`
+- **AND** 原 `rtc_publish` 票据未被撤销，P1 以原票据重新 `HELLO` 可再次接管并产生新代次
+
+### Requirement: 端点保活与空闲超时
+
+已登记端点 SHALL 可发送 `PING\n` 刷新活跃并收到 `PONG\n`，未知地址的 `PING` MUST 静默丢弃；服务端 MUST 按 `keepalive_interval` 向活动端点发送 `KEEPALIVE\n`。超过 `idle_timeout` 未活跃的端点 MUST 被移除并 `detach` 票据而不撤销票据，服务端尽力发送一次 `TIMEOUT\n`，原票据仍可重新 `HELLO`。
+
+#### Scenario: AC-RTC-09 保活、空闲超时与票据失效区分
+- **GIVEN** 配置较短 `idle_timeout` 的 RTC 服务，订阅端 L 以有效期较长的 `rtc_listen` 票据建立会话，另有未登记地址 X
+- **WHEN** L 按间隔发送 `PING\n`；X 发送 `PING\n`；随后 L 停止发送超过 `idle_timeout`，超时后再用同一票据发送 `HELLO`；另以短有效期票据建立订阅并等待票据过期
+- **THEN** L 的 `PING` 收到 `PONG\n`，会话保持并周期收到 `KEEPALIVE\n`；X 的 `PING` 无回复；超时后 `subscribers` 归零且 L 收到一次 `TIMEOUT\n`，票据未被撤销，重新 `HELLO` 得到 `HELLO_OK\n`
+- **AND** 票据过期后端点被移除，再用原票据 `HELLO` 得到 `HELLO_DENIED\n`
+
+### Requirement: 登记与撤权并发及撤销后停止转发
+
+`HELLO` 登记 MUST 先在状态表预占端点再调用 `GrantStore::authorize`；授权与撤销交错时 MUST NOT 留下已撤销却活动的端点。撤销返回后该端点 MUST NOT 再转发或接收 RTP，也不得计入会话状态；同址新端点不得被旧端点的迟到移除误删。
+
+#### Scenario: AC-RTC-10 登记与撤权并发
+- **GIVEN** 控制面与 RTC 端口已启用，登记可撤销的 `rtc_publish` 与 `rtc_listen` 票据
+- **WHEN** 并发循环执行登记、撤销与 `HELLO`/RTP 发送，并在撤销调用返回后立即从原地址发送 RTP 与 `PING\n`
+- **THEN** 每次撤销返回后该端点不再转发或接收 RTP、`PING` 无 `PONG\n`，会话状态不再计入；交错的 `HELLO` 只能得到 `HELLO_DENIED\n` 或 `HELLO_OK\n` 且随即随撤销被移除，不残留会话
+- **AND** 全部并发结束后 `publishers` 与 `subscribers` 为零，其他流与端点不受影响
+
+### Requirement: 多流多订阅与单端清理隔离
+
+RTC 转发 MUST 按 `stream_key` 隔离，不同流键的发布端与订阅端互不串流。同一 `rtc_listen` 票据可用于多个地址的订阅端，单端空闲超时 MUST 只 `detach` 该连接，不影响其他端点与票据有效性；撤销单张票据 MUST 只清理其登记连接。
+
+#### Scenario: AC-RTC-11 多流多订阅与单端清理隔离
+- **GIVEN** 流 K1、K2 各有发布端与订阅端，其中 K1 的两个订阅端 L1、L2 使用同一 `rtc_listen` 票据
+- **WHEN** L1 空闲超时；撤销 K1 订阅票据；替换 K2 发布端
+- **THEN** L1 超时后 L2 仍持续收到 K1 的 RTP，共享票据仍有效并可重新 `HELLO`；撤销共享票据后 L2 停止收包而 K2 不受影响
+- **AND** K1 与 K2 的 RTP 互不串流，K2 发布端替换只影响 K2
+
+### Requirement: 旧代次清理与长时间运行有界
+
+流在无发布端且无订阅端后 MUST 清理其 `streams_` 状态与状态快照，使状态查询返回全零；`generation` MUST 单调递增且不复用；活动端点、流与状态快照数量 MUST 只随活动端点增长，循环创建、替换、撤销与超时后 MUST NOT 累积。
+
+#### Scenario: AC-RTC-12 旧代次清理与长时间运行有界
+- **GIVEN** 配置较小 `max_endpoints` 的 RTC 服务
+- **WHEN** 串行循环超过 `max_endpoints` 数量轮次，每轮登记票据、`HELLO`、发送 RTP、执行替换、撤销或空闲超时直至该轮端点全部移除，再查询状态与诊断计数；随后以新票据建立新发布端
+- **THEN** 每轮结束后该流状态查询返回全零，活动端点与流计数归零且不随轮次增长；新发布端的 `generation` 大于历史全部值且不复用
+- **AND** 活动端点达到 `max_endpoints` 时新端点被拒，释放后可再次登记
+
+### Requirement: 新增行为回归与独立验收
+
+新增行为 MUST 由单元与真实 UDP 进程测试覆盖并在 Linux 四套构建预设全部通过；StreamRelay MUST 保持独立可部署，不依赖 LiveMesh 源码或数据库，与 LiveMesh 的联调单独留证。
+
+#### Scenario: AC-RTC-13 独立验收与双项目联调
+- **GIVEN** Linux 构建环境与 GoogleTest
+- **WHEN** 分别按 Debug、Release、ASan+UBSan、TSan 预设构建并运行 CTest，再与 LiveMesh 适配器变更在真实进程中联调
+- **THEN** 四套预设全部通过且包含新增 RTC 单元与进程用例；StreamRelay 独立进程测试不依赖 LiveMesh
+- **AND** 双项目联调记录双方版本、实际覆盖与失败原因

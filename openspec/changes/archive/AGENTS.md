@@ -4,6 +4,7 @@
 
 | 名称 | 类型 | 作用说明 |
 | :--- | :--- | :--- |
+| `2026-12-26-harden-rtc-session-reliability/` | 目录 | RTC 会话与撤权可靠性加固（AC-RTC-07～13，修订 AC-RTC-01/04） |
 | `2026-12-25-add-rtp-sfu-forwarding/` | 目录 | 最小 RTP/SFU 转发与票据鉴权（AC-RTC-01～06） |
 | `2026-12-25-add-media-access-control/` | 目录 | 可选媒体访问控制与主动断流 |
 | `2026-12-25-add-configurable-listen-address/` | 目录 | `--listen` 监听地址与 vhost 归一 |
