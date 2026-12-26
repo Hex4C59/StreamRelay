@@ -2,11 +2,15 @@
 
 适用于整个仓库。开始开发前阅读[开发制度](docs/development.md)、[架构设计](ARCHITECTURE.md)与[路线图](ROADMAP.md)。M0 [工程基线](docs/baseline.md)、M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（2026-12-23 带已知缺口放行，[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立里程碑（M0–M3.2）全部收官；当前主程序支持 Origin（`--rtmp` / `--role origin`）与 Edge（`--role edge --origin <host:port>`）双角色部署、HTTP-FLV / 内存 HLS 统一播放、按需回源与千级并发持续分发，见[启动与测试](README.md#在-linux-下编译和运行)。2026-12-25 另已验收并归档可选媒体鉴权（[归档记录](openspec/changes/archive/2026-12-25-add-media-access-control/tasks.md)）、`add-configurable-listen-address`（`--listen <ipv4>` 监听地址与 IP/localhost 归一 `__defaultVhost__`，[归档记录](openspec/changes/archive/2026-12-25-add-configurable-listen-address/tasks.md)）与 `add-authenticated-origin-relay`（`purpose=relay` 回源票据、`X-Relay-Token`、Edge `--origin-relay-token` 与 401/403 冷却，[归档记录](openspec/changes/archive/2026-12-25-add-authenticated-origin-relay/tasks.md)）。2026-12-26 另已验收并归档 `harden-rtc-session-reliability`（C4.0 StreamRelay 侧：按地址索引端点、重复 `HELLO` 幂等、同流键发布接管、`PING`/`PONG`/`TIMEOUT` 保活与空闲 `detach`、登记与撤权并发、空流状态清理与 `--rtc-idle-timeout-ms`，[归档记录](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)）。
 
+## C4.3 RTC 反馈转发（2026-12-26 已验收）
+
+[RTCP 反馈转发](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/tasks.md)：`src/rtc/` 按源和代次转发 SR/RR/NACK/PLI，不做补包；`tests/rtc_test.cpp` 与 `tests/rtc_process_test.py` 验证独立字节和通用 UDP 对端。`tools/rtc_impairment.py` 仅在回环测试使用，对应用例 `tests/rtc_impairment_test.py`。不将工具或 LiveMesh 引入服务端构建依赖。见[现行规格](openspec/specs/rtp-sfu-forwarding/spec.md)。
+
 ## Spec + TDD
 
 1. 开发者决定目标、优先级、关键取舍和验收结果。Agent 先检查工作区和相关规格，保护已有改动。新功能编码前，一次性提交需求范围、编号验收场景、关键设计和验证计划供开发者确认。确认后自主编写源码、配置、测试和文档，构建、调试、自审。只对超出确认范围的变化重新确认。
 2. 使用本仓库的 OpenSpec 2.4.1。在根目录 PowerShell 中执行 `.\.agents\node_modules\.bin\openspec.cmd`，缺失时按[工具恢复步骤](docs/development.md#恢复本地工具)操作。规格及变更只写入本项目的 `openspec/`。跨项目引用带项目名和里程碑编号。
-3. 每个新行为或缺陷先编写和运行失败测试，确认原因后再最小实现，重构后回归。禁止削弱断言。优先迁移全部调用方并清理旧实现。仅为明确的对外契约保留兼容行为。
+3. 每个新行为或缺陷先编写和运行失败测试，确认原因后再最小实现，重构后回归。禁止削弱断言。优先迁移全部调用方并清理旧实现。仅为明确的对外契约保留兼容行为。跨模块或跨进程改动按[可运行闭环切片](docs/development.md#跨模块变更按可运行闭环切分)：尽早跑独立的真实小闭环，关键接线先补确定性管线快测，文档随片更新；完整回归最后单独执行。
 4. 按验收编号记录结果和未验证项，技术验证通过后保留本地改动。只有开发者明确验收后才同步正式规格并归档。未经明确授权，不提交、推送、合并、部署或进行破坏性操作。
 
 ## 与 LiveMesh 协作

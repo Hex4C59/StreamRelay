@@ -2,7 +2,7 @@
 
 ## Purpose
 
-定义 StreamRelay 可选最小 RTP/SFU 转发能力（`--rtc-port`）：UDP 入口 `HELLO` 票据绑定、`rtc_publish` / `rtc_listen` 用途隔离、RFC 3550 RTP 边界校验、同流键原样扇出、端点索引与重复 HELLO 幂等、同流键发布接管、`PING`/`PONG`/`KEEPALIVE`/`TIMEOUT` 保活与空闲 `detach`、登记与撤权并发、撤销与到期端点清理、空流状态清理、RTC 会话状态查询与凭据脱敏（`AC-RTC-01`–`AC-RTC-13`）。
+定义 StreamRelay 可选最小 RTP/SFU 转发能力（`--rtc-port`）：UDP 入口 `HELLO` 票据绑定、`rtc_publish` / `rtc_listen` 用途隔离、RFC 3550 RTP 边界校验、同流键原样扇出、端点索引与重复 HELLO 幂等、同流键发布接管、`PING`/`PONG`/`KEEPALIVE`/`TIMEOUT` 保活与空闲 `detach`、登记与撤权并发、撤销与到期端点清理、空流状态清理、RTC 会话状态查询、凭据脱敏与精简 RTCP 反馈转发（`AC-RTC-01`～`AC-RTC-17`）。
 
 ## Requirements
 
@@ -135,3 +135,41 @@ RTC 转发 MUST 按 `stream_key` 隔离，不同流键的发布端与订阅端�
 - **WHEN** 分别按 Debug、Release、ASan+UBSan、TSan 预设构建并运行 CTest，再与 LiveMesh 适配器变更在真实进程中联调
 - **THEN** 四套预设全部通过且包含新增 RTC 单元与进程用例；StreamRelay 独立进程测试不依赖 LiveMesh
 - **AND** 双项目联调记录双方版本、实际覆盖与失败原因
+
+### Requirement: 单数据报 RTCP 子集与复用
+
+RTC 服务 SHALL 在原 UDP 端口按未掩码的第二字节识别 RTCP，保留文本控制和 PT 96/97 RTP（含 Marker）。RTCP MUST 为 V=2、P=0、网络字节序、单包且不超过 1200 字节，长度字段加一后乘 4 必须恰等于报文长度。仅允许 SR (PT=200, RC=0, 28 B)、RR (201, RC=1, 32 B)、Generic NACK (205, FMT=1, 12 B 加 1～4 个 4 B PID/BLP，展开总计最多 32 个序号) 与 PLI (206, FMT=1, 12 B)。
+
+#### Scenario: AC-RTC-14 独立样本和边界
+- **GIVEN** 四类手工字节样本、Marker 置位的 RTP 和既有 HELLO/PING
+- **WHEN** 逐个输入合法包、逐字节截断、错误版本、长度、RC/FMT、padding、未知类型、复合包、超量 NACK 和超长报文
+- **THEN** 仅合法 RTCP 解析出正确类型、发送 SSRC 和目标 SSRC；畸形报文不转发、不产生媒体就绪或包计数，RTP 与控制报文不误分类
+
+### Requirement: 已绑定流内的双向反馈
+
+服务 MUST 仅从当前发布端已接收的合法 RTP 获取每种媒体的当前 SSRC。发布者的 SR 必须匹配已知源，原样转发给同流有效订阅端。订阅者的 RR 报告块源和 NACK 的媒体源必须匹配当前音频或视频；PLI 只允许当前视频。反馈 MUST 只发给同流当前发布者。服务 MUST NOT 生成报告、缓存补包或改写报文。
+
+#### Scenario: AC-RTC-15 反馈方向与流隔离
+- **GIVEN** 两流可用相同 SSRC，第一流有两个订阅者，另有未登记端点
+- **WHEN** 在首个 RTP 前后分别发送 SR、RR、NACK、PLI，穿插错误方向、错目标、音频 PLI，随后由发布者原包重传
+- **THEN** 合法包仅正确的目标逐字节收到，其他流、未授权端点和同流其他订阅端收不到反向反馈；RTCP 不改变 `receiving` 和 `rtp_packets`
+- **AND** 重传 RTP 按现有同流扇出计数并交给订阅端自行去重
+
+### Requirement: 控制流量和代次有界
+
+服务 SHALL 对可转发 RTCP 按端点、流分别限制每秒 64、128 报，并对每流视频 PLI 限制至少间隔 500 ms，超限丢弃并计数。服务 MUST 在转发前复核当前端点与发布代次，接管清空旧轨绑定及流限额，端点失效即移除其权限与资源。不得持状态锁反向调用票据库。
+
+#### Scenario: AC-RTC-16 限速、接管和失效隔离
+- **GIVEN** 多端点、两条流、可控时间和可撤销票据
+- **WHEN** 跨限额、连续 PLI，再重复 HELLO、切换到新 SSRC 的发布者、并发撤销、到期或空闲清理
+- **THEN** 限额内正常转发、超限计数且后续窗口恢复，重复 HELLO 不重置配额，健康流正常；接管后旧源反馈不交给新发布者，失效端点移除后不再发出或接收新转发，空流不留状态
+
+### Requirement: 独立互通与可重复的损伤验证
+
+服务 MUST 在不引入业务依赖的情况下通过通用对端独立进程测试。回环损伤工具 MUST 独立于服务、固定种子、按来源分离地址、限制队列及端点数，不读取私有字段、不生成媒体、不修改系统网络，退出释放本次资源。
+
+#### Scenario: AC-RTC-17 Linux 单独运行并记录联调边界
+- **GIVEN** Linux 四套预设、真实 RTC 进程、通用 UDP 对端及隔离回环端口
+- **WHEN** 验证双向反馈及异常，在工具两端验证无损、定向丢包、时延、限带、短断、恢复及清理，再跑全量 CTest
+- **THEN** 四套预设均包含且通过新增用例和原有回归，工具按配置注入并输出实际计数，输出不含令牌、接入值或媒体负载
+- **AND** 先完成上述独立验证，再与 LiveMesh C4.3 联调，版本、网络条件与结果单独记录，不以包计数推断终端播放

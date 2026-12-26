@@ -92,6 +92,18 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 
 服务端按 `keepalive_interval`（默认 1 秒）向活动端点发送 `KEEPALIVE\n`；已登记端点发送 `PING\n` 刷新活跃并收到 `PONG\n`（未知地址静默丢弃）。超过 `--rtc-idle-timeout-ms`（默认 30000）未活跃的端点被移除并尽力收到一次 `TIMEOUT\n`，其票据不被撤销，可原票据重新 `HELLO`；票据撤销或自身到期则立即清除对应端点，旧票据 `HELLO` 得到 `HELLO_DENIED\n`。`GET /control/v1/rtc/sessions?stream_key=...` 返回 `publishers`、`subscribers`、`receiving`、`generation`、`rtp_packets`、`dropped`；无活动端点的流状态归零。测试对端见 `tools/rtc_peer.py`（`--ping-interval-ms` 发送 `PING` 保活）。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录分为[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)与[会话和撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)。
 
+#### RTC 反馈（C4.3）
+
+同一 UDP socket 先识别文本，再按第二字节完整值 192～223 分流 RTCP，带 Marker 的 RTP 仍是 224/225。每个数据报只收一个 V2、无 padding、长度精确的网络序控制包（上限 1200 B）。不支持复合包、RTX 或 SDP 协商。见[报文与场景 AC-RTC-14～17](openspec/specs/rtp-sfu-forwarding/spec.md)。
+
+- 当前发布者先发对应 PT 的有效 RTP 绑定 SSRC，再发 SR（200/RC0，28 B），原样扇出给同流订阅端。订阅者只向同流当前发布者发 RR（201/RC1，32 B）、NACK（205/FMT1，16～28 B，1～4 个 PID/BLP，去重前最多 32 个序号）和视频 PLI（206/FMT1，12 B）。目标必须命中相应绑定。
+- 每单调秒每端点最多 64、每流最多 128 报，视频 PLI 每流至少间隔 500 ms；超限只计内部诊断。RTCP 不触发 `receiving`、不增加 `rtp_packets`。**原包补发由发布端负责**，补发 RTP 仍计数并扇出，订阅端自行去重。服务端不缓存媒体、不生成报告。
+- 先升级到支持 C4.3 RTCP 的本服务，再升级发布/订阅端；旧端仅 RTP 可继续运行，不保证反馈可用。接管应使用新 SSRC，裸 RTCP 不含代次。票据、启动参数与控制 API 不变，明文仅用于可信隔离环境。
+
+**测试工具**：在 Linux 本仓根用 `python3 -I -B tools/rtc_impairment.py --port <回环RTC端口> --seed 43`，客户端仅把 RTC 地址改到输出的 `READY <端口>`。仅绑定/转至 127.0.0.1，最多 8 对来源、1024 个待发包。stdin 每行一条 `mode none`、`mode loss down 5`、`mode jitter down 50`、`mode rate up 800`、`mode drop-video up 1`、`mode outage`、`stats` 或 `quit`；单向模式支持 `up`（客户端发往服务）/`down`，依次按百分比、均匀随机延迟上限 ms、UDP 负载 kbps 或 PT96 包数作用于 RTP。限带排队上限 100 ms，空闲可发一个更慢的单包。短断双向阻断所有报文 1 秒。阶段切换丢旧积压，统计见 JSON `previous`/`current`，`forwarded` 只表示内核接受发送。EOF 退出；不改系统网络，生产程序不调用工具。
+
+**验证边界**：[独立与联合记录](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/tasks.md#验证记录)分开留证。独立测试先用通用 UDP 对端核对反馈路由和撤权，联合回环再由两个 LiveMesh 客户端验证实际补包、调码与持续播放。联合自动化使用合成源、无头渲染和虚拟音频时钟，不代表隔离局域网或设备已测；现场清单由 LiveMesh README 维护，本工具不能注入非回环链路。
+
 ```sh
 "$SR_BUILD/debug/streamrelay" --rtmp --http-port 8080 \
   --control-port 1985 --control-token ctl-secret --rtc-port 1990
@@ -193,7 +205,7 @@ Windows PowerShell 7 中先设置 `$env:CACHE_ROOT = 'E:\Cache'`（或 `. E:\env
 
 预设通过 `GTest_ROOT` 提供安装位置。CTest 注册 `network_tests`（M1.1 底层网络与回显桩回归）、`rtmp_tests`（M1.2 RTMP 协议与并发单元测试）、`media_tests`（M1.3 H.264/AAC 解包、GOP 缓存与中途订阅测试）、`flv_tests`（M1.4 FLV 封装、HTTP 解析与非阻塞冷流等待测试）、`pool_slow_reader_tests`（M2.1 有界内存池、分散写零拷贝与慢观众 GOP 跳帧恢复测试）、`hls_tests`（M2.2 Annex B/ADTS、188 字节 TS/CRC32/PCR、滑动 M3U8 与统一路由测试）、`edge_relay_tests`（M3.1 HTTP-FLV 客户端解封装、并发请求合并、退避抖动、宽限期重入、HLS 租约与旧代次隔离测试）、`access_control_tests`（票据校验、撤销、过期与控制接口单元测试）、`process_lifecycle`、`access_process_lifecycle`、`listen_address_lifecycle` 和 `auth_relay_process_lifecycle`（Python 黑盒进程测试，可分别通过 `python3 tests/process_test.py "$SR_BUILD/debug/streamrelay" -v`、`python3 tests/access_process_test.py "$SR_BUILD/debug/streamrelay" -v`、`python3 tests/listen_address_test.py "$SR_BUILD/debug/streamrelay" -v` 与 `python3 tests/auth_relay_process_test.py "$SR_BUILD/debug/streamrelay" -v` 单独执行）。
 
-RTC 回归包括 `rtc_tests` 的 RTP 解析和会话单元测试，以及 `rtc_process_lifecycle` 的真实 UDP 进程测试。可用 `ctest --preset debug -R '^(RtpPacketTest\.|RtcServerTest\.|rtc_process_lifecycle$)'` 单独运行，不需要启动 LiveMesh。
+RTC 回归包括 `rtc_tests` 的 RTP/RTCP 与会话单测、`rtc_process_lifecycle` 的真实 UDP 进程测试和 `rtc_impairment` 的回环工具测试。可用 `ctest --preset debug -R '^(RtpPacketTest\.|RtcpPacketTest\.|RtcServerTest\.|rtc_process_lifecycle$|rtc_impairment$)' --no-tests=error --output-on-failure` 单独运行，不需要启动 LiveMesh。[独立与联合记录](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/tasks.md)分别列出。
 
 ## 目录与能力
 

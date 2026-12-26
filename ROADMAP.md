@@ -113,13 +113,13 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### RTC 后续计划与 LiveMesh C4 联调
 
-[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)和[会话与撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)均已验收。下表引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)的编号，C4.0 之后的媒体侧工作仍属计划。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
+[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)和[会话与撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)均已验收。下表引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)的编号，C4.3 已于 2026-12-26 验收，C4.4 以后仍属计划。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
 
 | 对应阶段 | StreamRelay 侧计划与验证重点 |
 | --- | --- |
 | LiveMesh C4.0（已验收，2026-12-26） | 完善 UDP 端点索引、重复 HELLO、保活与空闲清理，区分端点超时和票据失效。验证同键发布冲突、登记与撤权并发、旧代次清理、多流多订阅及长时间运行；重复接入不重复扇出，单端清理不误停其他端 |
 | LiveMesh C4.1～C4.2 | 核对 PT 96/97、数据报上限和端点接入约定。以独立样本验证 RTP 原样转发，再与两个 Windows 客户端联调；包计数不能替代远端解码、首帧和声音证据 |
-| LiveMesh C4.3 | 约定 RTCP SR/RR、NACK、PLI 的反馈路径、重传责任和资源上限。验证弱网下反馈送到对应发布端，其他流不受影响 |
+| LiveMesh C4.3（已验收，2026-12-26） | 已在原端口实现 SR 下行、RR/NACK/视频 PLI 上行，按流和端点限额，发布者补发。独立四预设、回环损伤工具与联合证据见[任务记录](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/tasks.md) |
 | LiveMesh C4.4～C4.6 | 按流键和独立票据验证多发布流、多订阅端、单端撤权及批量清理。四端联调记录转发量、丢包、资源占用和恢复用时；不把 HTTP-FLV 容量结论套用到 RTC |
 
 麦位审批和凭据分发归 LiveMesh，编解码、四宫格、设备控制与本地混音归客户端。StreamRelay 不依赖下游用户、房间或席位模型。

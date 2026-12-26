@@ -209,6 +209,58 @@ class RtcProcessTest(unittest.TestCase):
             for secret in ALL_SECRETS:
                 self.assertNotIn(secret.encode(), logs)
 
+    def test_rtcp_routing_ac14_ac15(self):
+        port = 1988
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0", "--control-port", str(port),
+                   "--control-token", SECRET, "--rtc-port", "0") as proc:
+            _, _, udp = ready(proc)
+            key, other = "__defaultVhost__/rtc/sample", "__defaultVhost__/rtc/other"
+            expires = int(time.time() * 1000) + 60000
+            for i, role in enumerate(("rtc_publish", "rtc_listen") * 2):
+                self.assertEqual(register(port, TOKENS[i], key if i < 2 else other, role, expires)[0], 200)
+            with open_peer(udp) as p, open_peer(udp) as l, open_peer(udp) as l2, \
+                    open_peer(udp) as p2, open_peer(udp) as l3, open_peer(udp) as unbound:
+                for sock, stream, ix, role in ((p, key, 0, "publish"), (l, key, 1, "listen"),
+                                               (l2, key, 1, "listen"), (p2, other, 2, "publish"),
+                                               (l3, other, 3, "listen")):
+                    self.assertEqual(hello_ok(sock, stream, TOKENS[ix], role), b"HELLO_OK\n")
+                sr = bytes.fromhex("80 c8 00 06 deadbeef 01020304 05060708 00015f90 00000001 00000004")
+                rr = bytes.fromhex("81 c9 00 07 00112233 deadbeef 08000001 00010002 00000003 03040506 00010000")
+                nack = bytes.fromhex("81 cd 00 03 00112233 deadbeef ffff0001")
+                pli = bytes.fromhex("81 ce 00 02 00112233 deadbeef")
+                video = rtp_packet(96 | 128)
+                audio = rtp_packet(97)[:8] + b"aud1abcd"
+                p.send(sr)  # No media SSRC yet. Neither RTCP direction binds an SSRC.
+                l.send(rr)
+                with self.assertRaises(socket.timeout):
+                    recv_status(l, 0.1)
+                self.assertFalse(rtc_state(port, key)["receiving"])
+                p2.send(video)
+                self.assertEqual(recv_status(l3), video)
+                for packet in (video, audio, sr):
+                    p.send(packet)
+                    for listener in (l, l2):
+                        self.assertEqual(recv_status(listener), packet)
+                for feedback in (rr, nack, pli, nack[:8] + b"aud1" + nack[12:]):
+                    l.send(feedback)
+                    self.assertEqual(recv_status(p), feedback)
+                # Non-member, wrong direction, malformed and wrong-media feedback cannot leak.
+                unbound.send(nack)
+                l.send(sr)
+                p.send(nack)
+                l.send(pli[:8] + b"aud1")
+                l.send(nack[:8] + b"bad!" + nack[12:])
+                l.send(nack + nack)
+                p.send(sr[:-1])
+                for sock in (p, p2, l2, l3, unbound):
+                    with self.assertRaises(socket.timeout):
+                        recv_status(sock, 0.08)
+                self.assertEqual(rtc_state(port, key)["rtp_packets"], 2)
+                p.send(video)  # Retransmit from publisher, not from relay storage.
+                for listener in (l, l2):
+                    self.assertEqual(recv_status(listener), video)
+                self.assertEqual(rtc_state(port, key)["rtp_packets"], 3)
+
     def test_rtc_port_requires_control_mode(self):
         with child(SERVER, "--rtmp", "--rtc-port", "0") as proc:
             proc.wait(timeout=5)

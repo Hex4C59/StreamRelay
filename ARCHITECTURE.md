@@ -68,6 +68,7 @@ StreamRelay 可以直接服务 OBS 和兼容播放器。接入 LiveMesh 等业�
 
 - **媒体接入**　对外公开推拉流协议、地址规则及实际支持的操作。业务应用可自行适配。内部线程、缓存、节点拓扑和转发表不进入业务接口。
 - **权限和状态**　业务应用决定是否允许用户发布或观看。开启 `--control-port` / `--control-token` 后，媒体侧通过回环控制接口登记不透明票据，在 RTMP 发布、HTTP-FLV 与 HLS 入口验证凭据并执行撤销断流；`GET /control/v1/streams` 返回 Publishing/代次/真实就绪（视频配置与 IDR）/订阅者数。票据用途分为 `publish`（RTMP 推流）、`watch`（观众 FLV/HLS 播放）、`relay`（Edge 以 `X-Relay-Token` 回源 HTTP-FLV）与可选 RTC 的 `rtc_publish` / `rtc_listen`（UDP `HELLO` 绑定），五种用途不可混用。未配置控制参数时保持无鉴权模式；发出地址不等于完成鉴权、流已就绪或撤权成功。流中断也不能替业务应用决定关播。
+- **RTC 反馈（[归档设计](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/design.md)）**　RTC 线程在同一 socket 上先区分文本、RTCP 与 RTP。当前发布端点各保存一个视频/音频 SSRC，合法 RTP 才能更新。解析后在 `state_mutex_` 内复核流、端点 ID 与目标，非阻塞原报文发送：发布 SR 下行，订阅 RR/NACK 和视频 PLI 上行。每秒端点 64、流 128 报，PLI 至少间隔 500 ms。撤权仍按 `GrantStore` → `state_mutex_` 锁序，发布移除或接管清代次反馈，已发包不能追回。补发由发布者完成，同流去重和同步由订阅者完成。控制报文不计媒体；无服务器重传缓存或下游工程依赖。
 - **范围**　M1 至 M3 聚焦单路直播分发。可选 `--rtc-port` 提供最小 RTP/SFU（`HELLO` 票据绑定、按地址索引的端点表、重复 `HELLO` 幂等、同流键发布接管、`PING`/`PONG`/`KEEPALIVE`/`TIMEOUT` 保活与空闲 `detach`、RFC 3550 原样扇出），不含 ICE/DTLS/SRTP/SDP、混流或转码；需要完整 WebRTC 网关时另选独立服务。无需绑定特定业务项目。
 
 ## 开发参考

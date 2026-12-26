@@ -44,6 +44,7 @@ struct RtcConfig {
     // Test-only seam invoked on the RTC thread between GrantStore::authorize and
     // endpoint activation. Production leaves it empty.
     std::function<void()> after_authorize;
+    std::function<std::chrono::steady_clock::time_point()> feedback_clock = std::chrono::steady_clock::now;
 };
 
 struct RtcState {
@@ -53,6 +54,7 @@ struct RtcState {
     std::uint64_t generation = 0;
     std::uint64_t rtp_packets = 0;
     std::uint64_t dropped = 0;
+    std::uint64_t rtcp_limited = 0;  // Internal diagnostics; not a media loss.
 };
 
 using RtcStateQuery = std::function<RtcState(const std::string& stream_key)>;
@@ -84,6 +86,8 @@ private:
     void send_status(const EndpointKey& to, std::string_view status);
     void handle_hello(const std::uint8_t* data, std::size_t size,
                       const EndpointKey& from);
+    void handle_rtcp(const std::uint8_t* data, std::size_t size,
+                     const std::shared_ptr<Endpoint>& sender);
     void handle_rtp(const std::uint8_t* data, std::size_t size,
                     const std::shared_ptr<Endpoint>& sender);
     std::shared_ptr<Endpoint> remove_endpoint_locked(const EndpointKey& key, std::uint64_t id);

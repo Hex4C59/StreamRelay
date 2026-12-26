@@ -1,6 +1,7 @@
 #include "rtc/rtc_server.hpp"
 
 #include "net/session.hpp"
+#include "rtc/rtcp_packet.hpp"
 
 #include <array>
 #include <cerrno>
@@ -79,14 +80,30 @@ struct RtcServer::Endpoint {
     access::Purpose purpose = access::Purpose::kRtcListen;
     bool authorized = false;
     std::chrono::steady_clock::time_point last_seen;
+    // Bound to this publisher's lifetime, not to the stream key across takeovers.
+    std::optional<std::uint32_t> video_ssrc;
+    std::optional<std::uint32_t> audio_ssrc;
+    std::uint64_t feedback_generation = 0;
+    std::chrono::seconds feedback_second{};
+    unsigned feedback_count = 0;
 };
 
 struct RtcServer::StreamState {
+    std::chrono::seconds feedback_second{};
+    unsigned feedback_count = 0;
+    std::uint64_t limited = 0;
+    std::optional<std::chrono::steady_clock::time_point> last_pli;
     std::uint64_t generation = 0;
     std::uint64_t rtp_packets = 0;
     std::uint64_t dropped = 0;
     std::shared_ptr<Endpoint> publisher;
     std::unordered_map<std::uint64_t, std::shared_ptr<Endpoint>> listeners;
+
+    void reset_feedback() {
+        feedback_count = 0;
+        last_pli.reset();
+        limited = 0;
+    }
 };
 
 RtcServer::RtcServer(RtcConfig config, std::shared_ptr<access::GrantStore> grants)
@@ -225,6 +242,11 @@ void RtcServer::handle_datagram(const std::uint8_t* data, std::size_t size,
         send_status(from, "PONG\n");
         return;
     }
+    // Check the entire type byte before masking the RTP marker bit.
+    if (size >= 2 && data[1] >= 192 && data[1] <= 223) {
+        handle_rtcp(data, size, ep);
+        return;
+    }
     handle_rtp(data, size, ep);
 }
 
@@ -306,6 +328,7 @@ void RtcServer::handle_hello(const std::uint8_t* data, std::size_t size,
                 }
                 stream.publisher = ep;
                 stream.generation = next_generation_++;
+                stream.reset_feedback();
                 stream.rtp_packets = 0;
                 stream.dropped = 0;
             } else {
@@ -335,6 +358,7 @@ void RtcServer::publish_state_locked(const std::string& stream_key, const Stream
     snapshot.generation = stream.generation;
     snapshot.rtp_packets = stream.rtp_packets;
     snapshot.dropped = stream.dropped;
+    snapshot.rtcp_limited = stream.limited;
     state_snapshots_[stream_key] = snapshot;
 }
 
@@ -344,6 +368,7 @@ void RtcServer::detach_endpoint_locked(const std::shared_ptr<Endpoint>& ep) {
     auto& stream = stream_it->second;
     if (stream.publisher && stream.publisher->id == ep->id) {
         stream.publisher.reset();
+        stream.reset_feedback();
         stream.rtp_packets = 0;
     }
     stream.listeners.erase(ep->id);
@@ -370,11 +395,59 @@ void RtcServer::remove_endpoint(std::uint64_t id, const EndpointKey& key) {
     (void)remove_endpoint_locked(key, id);
 }
 
+void RtcServer::handle_rtcp(const std::uint8_t* data, std::size_t size,
+                            const std::shared_ptr<Endpoint>& sender) {
+    const auto packet = parse_rtcp_packet(data, size);
+    if (!packet) return;
+    const bool report = packet->type == RtcpType::kSenderReport;
+    if (report != (sender->purpose == access::Purpose::kRtcPublish)) return;
+
+    // Revocation may have removed the endpoint while the datagram was being parsed.
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = streams_.find(sender->stream_key);
+    if (it == streams_.end()) return;
+    auto& stream = it->second;
+    const auto& pub = stream.publisher;
+    if (!pub || (report ? pub->id != sender->id : !stream.listeners.count(sender->id))) return;
+    if (pub->video_ssrc != packet->media_ssrc &&
+        (packet->type == RtcpType::kPli || pub->audio_ssrc != packet->media_ssrc)) return;
+
+    const auto now = config_.feedback_clock();
+    const auto second = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch());
+    if (sender->feedback_second != second || sender->feedback_generation != stream.generation) {
+        sender->feedback_second = second;
+        sender->feedback_generation = stream.generation;
+        sender->feedback_count = 0;
+    }
+    if (stream.feedback_second != second) {
+        stream.feedback_second = second;
+        stream.feedback_count = 0;
+    }
+    const bool pli = packet->type == RtcpType::kPli;
+    if (sender->feedback_count >= 64 || stream.feedback_count >= 128 ||
+        (pli && stream.last_pli && now - *stream.last_pli < std::chrono::milliseconds(500))) {
+        ++stream.limited;
+        publish_state_locked(sender->stream_key, stream);
+        return;
+    }
+    ++sender->feedback_count;
+    ++stream.feedback_count;
+    if (pli) stream.last_pli = now;
+
+    const std::string_view bytes(reinterpret_cast<const char*>(data), size);
+    if (report) {
+        for (const auto& entry : stream.listeners) send_status(entry.second->key, bytes);
+    } else {
+        send_status(pub->key, bytes);
+    }
+}
+
 void RtcServer::handle_rtp(const std::uint8_t* data, std::size_t size,
                            const std::shared_ptr<Endpoint>& sender) {
     const auto ep = sender;
     if (!ep || !ep->authorized || ep->purpose != access::Purpose::kRtcPublish) return;
-    if (!parse_rtp_packet(data, size).has_value()) return;
+    const auto packet = parse_rtp_packet(data, size);
+    if (!packet) return;
     std::lock_guard<std::mutex> lock(state_mutex_);
     const auto it = streams_.find(ep->stream_key);
     if (it == streams_.end() || !it->second.publisher ||
@@ -382,6 +455,8 @@ void RtcServer::handle_rtp(const std::uint8_t* data, std::size_t size,
         return;
     }
     auto& stream = it->second;
+    auto& source = packet->payload_type == kPayloadTypeH264 ? ep->video_ssrc : ep->audio_ssrc;
+    source = packet->ssrc;
     ++stream.rtp_packets;
     for (const auto& [id, listener] : stream.listeners) {
         const sockaddr_in addr = to_sockaddr(listener->key);

@@ -1,4 +1,5 @@
 #include "rtc/rtp_packet.hpp"
+#include "rtc/rtcp_packet.hpp"
 #include "rtc/rtc_server.hpp"
 #include "access/control.hpp"
 
@@ -119,6 +120,47 @@ bool recv_status(UdpPeer& peer, std::string& out, int timeout_ms = 300) {
     }
 }
 
+TEST(RtcpPacketTest, IndependentSamplesAndBoundsAC14) {
+    using streamrelay::rtc::parse_rtcp_packet;
+    using Bytes = std::vector<std::uint8_t>;
+    const Bytes sr{0x80,200,0,6, 1,2,3,4, 8,7,6,5,4,3,2,1, 0,0,0,8, 0,0,0,1, 0,0,0,4};
+    const Bytes rr{0x81,201,0,7, 1,2,3,4, 5,6,7,8, 2,0,0,1, 0,1,0,4, 0,0,0,3, 6,5,4,3, 0,1,0,0};
+    const Bytes nack{0x81,205,0,3, 1,2,3,4, 5,6,7,8, 0xff,0xff,0,1};
+    const Bytes pli{0x81,206,0,2, 1,2,3,4, 5,6,7,8};
+    for (const auto& bytes : {sr, rr, nack, pli}) {
+        for (std::size_t i = 0; i < bytes.size(); ++i) EXPECT_FALSE(parse_rtcp_packet(bytes.data(), i));
+        const auto packet = parse_rtcp_packet(bytes.data(), bytes.size());
+        ASSERT_TRUE(packet);
+        EXPECT_EQ(static_cast<std::uint8_t>(packet->type), bytes[1]);
+        EXPECT_EQ(packet->sender_ssrc, 0x01020304u);
+        EXPECT_EQ(packet->media_ssrc, bytes == sr ? 0x01020304u : 0x05060708u);
+        for (auto bit : {0x01, 0x20, 0x40}) {
+            auto bad = bytes;
+            bad[0] ^= bit;
+            EXPECT_FALSE(parse_rtcp_packet(bad.data(), bad.size()));
+        }
+        auto compound = bytes;
+        compound.insert(compound.end(), pli.begin(), pli.end());
+        EXPECT_FALSE(parse_rtcp_packet(compound.data(), compound.size()));
+    }
+    auto n = pli;
+    n[1] = 205;
+    EXPECT_FALSE(parse_rtcp_packet(n.data(), n.size()));
+    n.insert(n.end(), {0,1,255,255, 0,18,63,255}); // 17 + 15 = 32
+    n[3] = 4;
+    EXPECT_TRUE(parse_rtcp_packet(n.data(), n.size()));
+    n[18] = 127;
+    EXPECT_FALSE(parse_rtcp_packet(n.data(), n.size()));
+    n[18] = 0;
+    n.resize(28);
+    n[3] = 6;
+    EXPECT_TRUE(parse_rtcp_packet(n.data(), n.size()));
+    n.resize(32);
+    n[3] = 7;
+    EXPECT_FALSE(parse_rtcp_packet(n.data(), n.size()));
+    EXPECT_FALSE(parse_rtcp_packet(nullptr, 12));
+}
+
 TEST(RtpPacketTest, ValidatesHeaderAndExtends) {
     const auto basic = make_rtp(96, 1234);
     const auto parsed = parse_rtp_packet(basic.data(), basic.size());
@@ -230,6 +272,91 @@ TEST(RtcServerTest, HelloAuthFanoutAndRevoke) {
     publisher.send(std::string(reinterpret_cast<const char*>(rtp.data()), rtp.size()));
     EXPECT_FALSE(publisher.recv(reply, 100));
     EXPECT_EQ(server.state(key).publishers, 0u);
+}
+
+TEST(RtcServerTest, RtcpRateLimitsAndTakeoverAC16) {
+    auto grants = std::make_shared<GrantStore>();
+    std::atomic<int> ms{0};
+    RtcConfig cfg;
+    cfg.feedback_clock = [&] { return std::chrono::steady_clock::time_point{} + 1s * 10 +
+                                      std::chrono::milliseconds(ms.load()); };
+    RtcServer server(cfg, grants);
+    ASSERT_TRUE(server.started());
+    UdpPeer pub, other, a, b, c;
+    const auto expiry = now_ms() + 30000;
+    ASSERT_TRUE(grants->register_grant("publisher", "rtc", Purpose::kRtcPublish, expiry));
+    ASSERT_TRUE(grants->register_grant("listener", "rtc", Purpose::kRtcListen, expiry));
+    std::string reply;
+    auto join = [&](UdpPeer& peer, bool publishing) {
+        peer.set_dest(server.port());
+        peer.send(publishing ? "HELLO rtc publisher publish\n" : "HELLO rtc listener listen\n");
+        ASSERT_TRUE(recv_status(peer, reply));
+        ASSERT_EQ(reply, "HELLO_OK\n");
+    };
+    join(pub, true);
+    for (auto* peer : {&a, &b, &c}) join(*peer, false);
+    auto video = make_rtp(96, 42);
+    auto publish = [&](UdpPeer& p) {
+        p.send({reinterpret_cast<const char*>(video.data()), video.size()});
+        for (auto* peer : {&a, &b, &c}) ASSERT_TRUE(recv_status(*peer, reply));
+    };
+    publish(pub);
+    const std::string pli("\x81\xce\x00\x02\x01\x02\x03\x04\xde\xad\xbe\xef", 12);
+    const std::string nack("\x81\xcd\x00\x03\x01\x02\x03\x04\xde\xad\xbe\xef\x00\x01\x00\x00", 16);
+    a.send(pli);
+    ASSERT_TRUE(recv_status(pub, reply));
+    EXPECT_EQ(reply, pli);
+    ms = 499;
+    b.send(pli);
+    EXPECT_FALSE(recv_status(pub, reply, 50));
+    ms = 500;
+    b.send(pli);
+    ASSERT_TRUE(recv_status(pub, reply));
+    for (auto* peer : {&a, &b}) {
+        for (int i = 0; i < 63; ++i) {
+            peer->send(nack);
+            ASSERT_TRUE(recv_status(pub, reply));
+            EXPECT_EQ(reply, nack);
+        }
+        join(*peer, false);
+        peer->send(nack);
+        EXPECT_FALSE(recv_status(pub, reply, 50));
+    }
+    c.send(nack);
+    EXPECT_FALSE(recv_status(pub, reply, 50));
+    EXPECT_EQ(server.state("rtc").rtcp_limited, 4u);
+    ms = 1000;
+    a.send(nack);
+    ASSERT_TRUE(recv_status(pub, reply));
+    join(other, true);
+    a.send(nack);
+    EXPECT_FALSE(recv_status(other, reply, 50));
+    video[11] = 0x10;
+    publish(other);
+    a.send(nack);
+    EXPECT_FALSE(recv_status(other, reply, 50));
+    auto fresh = pli;
+    fresh[11] = 0x10;
+    a.send(fresh);
+    ASSERT_TRUE(recv_status(other, reply));
+    EXPECT_EQ(reply, fresh);
+    EXPECT_EQ(server.state("rtc").rtcp_limited, 0u);
+    EXPECT_EQ(grants->revoke("listener"), 3u);
+    ms = 1500;
+    a.send(fresh);
+    EXPECT_FALSE(recv_status(other, reply, 50));
+    ASSERT_TRUE(grants->register_grant("next", "rtc", Purpose::kRtcListen, expiry));
+    c.send("HELLO rtc next listen\n");
+    ASSERT_TRUE(recv_status(c, reply));
+    ASSERT_EQ(reply, "HELLO_OK\n");
+    c.send(fresh);
+    ASSERT_TRUE(recv_status(other, reply));
+    c.send(fresh);
+    EXPECT_FALSE(recv_status(other, reply, 50));
+    EXPECT_EQ(server.state("rtc").rtcp_limited, 1u);
+    EXPECT_EQ(grants->revoke("publisher"), 1u);
+    EXPECT_EQ(server.state("rtc").rtcp_limited, 0u);
+    EXPECT_EQ(server.state("rtc").subscribers, 1u);
 }
 
 TEST(RtcServerTest, ExpiryClosesEndpoint) {

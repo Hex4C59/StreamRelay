@@ -81,6 +81,7 @@ configure_target(streamrelay_cluster)
 
 add_library(streamrelay_rtc STATIC
     src/rtc/rtp_packet.cpp
+    src/rtc/rtcp_packet.cpp
     src/rtc/rtc_server.cpp)
 target_include_directories(streamrelay_rtc PUBLIC src)
 target_link_libraries(streamrelay_rtc PUBLIC streamrelay_access streamrelay_network Threads::Threads)
@@ -168,6 +169,11 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rtc_process_test.py
                 $<TARGET_FILE:streamrelay> -v)
     set_tests_properties(rtc_process_lifecycle PROPERTIES TIMEOUT 60)
+
+    add_test(NAME rtc_impairment
+        COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/rtc_impairment_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/rtc_impairment.py)
+    set_tests_properties(rtc_impairment PROPERTIES TIMEOUT 30)
 
     add_test(NAME loadtest_smoke
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/loadtest_test.py
