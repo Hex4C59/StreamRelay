@@ -3,13 +3,15 @@
 
 Pipe one command per line and consume its JSON reply. After READY <port>, use
 mode none, mode outage, mode loss up|down <percent>, mode jitter up|down <ms>,
-mode rate up|down <kbps>, mode drop-video up|down <count>, stats, or quit.
+mode rate up|down <kbps>, mode drop-video up|down <count>,
+mode hold-video up|down <1..1000 ms>, stats, or quit.
 Up means client to server. Mode changes discard old scheduled packets; stats
 count only datagrams observed by this process (not kernel drops). A forwarded
 packet was accepted by send/sendto, not necessarily received by the peer.
 """
 import argparse
 from contextlib import ExitStack
+import errno
 import heapq
 import json
 import os
@@ -29,10 +31,13 @@ READ_BATCH = 32
 MAX_COMMAND = 128
 MAX_OUTPUT = 65536
 OUTAGE_MS = 1000
+MAX_VIDEO_HOLD_MS = 1000
 NS_PER_MS = 1_000_000
+MAX_RELEASE_RETRY_NS = 20 * NS_PER_MS
 COUNTERS = (
     "received", "forwarded", "dropped_loss", "dropped_video", "dropped_outage",
     "delayed", "dropped_queue", "dropped_transition", "dropped_mapping", "dropped_socket",
+    "socket_deferrals", "last_socket_errno",
 )
 
 
@@ -56,6 +61,8 @@ class Stage:
         self.start_ns = start_ns
         self.start_ms = start_ms
         self.rate_tail_ns = start_ns
+        self.retry_after_ns = 0
+        self.retry_end_ns = None
         self.counters = {d: dict.fromkeys(COUNTERS, 0) for d in ("up", "down")}
 
     def snapshot(self, now_ns, now_ms):
@@ -68,8 +75,8 @@ class Stage:
             "elapsed_ms": (now_ns - self.start_ns) // NS_PER_MS,
             **self.counters,
         }
-        if self.mode == "outage":
-            snapshot["resume_ms"] = self.start_ms + OUTAGE_MS
+        if self.mode in ("outage", "hold-video"):
+            snapshot["resume_ms"] = self.start_ms + self.value
         return snapshot
 
 
@@ -150,6 +157,13 @@ class Proxy:
                     and counts["dropped_video"] < stage.value):
                 counts["dropped_video"] += 1
                 return
+            if stage.mode == "hold-video" and payload_type == 96:
+                deadline = stage.start_ns + stage.value * NS_PER_MS
+                # All held packets share a deadline. Use the serial for FIFO
+                # even when a batch spans multiple release_due calls.
+                if self.pending or time.monotonic_ns() < deadline:
+                    self.enqueue(deadline, direction, sock, packet, address)
+                    return
             if stage.mode == "jitter" and payload_type is not None and stage.value > 0:
                 deadline = time.monotonic_ns() + int(self.random.random() * stage.value * NS_PER_MS)
                 self.enqueue(deadline, direction, sock, packet, address)
@@ -177,24 +191,44 @@ class Proxy:
         counts["delayed"] += 1
         return True
 
+    def next_release(self):
+        return max(self.pending[0][0], self.stage.retry_after_ns)
+
     def release_due(self):
         for _ in range(READ_BATCH):
-            if not self.pending or self.pending[0][0] > time.monotonic_ns():
+            if not self.pending or self.next_release() > time.monotonic_ns():
                 return
-            _, _, direction, sock, packet, address = heapq.heappop(self.pending)
-            self.forward(direction, sock, packet, address)
+            _, _, direction, sock, packet, address = self.pending[0]
+            if not self.forward(direction, sock, packet, address, releasing=True):
+                return
+            heapq.heappop(self.pending)
 
-    def forward(self, direction, sock, packet, address=None):
-        counts = self.stage.counters[direction]
+    def forward(self, direction, sock, packet, address=None, *, releasing=False):
+        stage = self.stage
+        counts = stage.counters[direction]
         try:
             if address is None:
                 sock.send(packet)
             else:
                 sock.sendto(packet, address)
-        except OSError:
+        except OSError as error:
+            counts["last_socket_errno"] = error.errno or 0
+            if (releasing and stage.mode == "hold-video"
+                    and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK)):
+                # A burst can fill the nonblocking UDP send buffer. Keep the
+                # head in the heap and yield to control/audio before retrying.
+                # One shared budget covers the entire burst, not each packet.
+                now = time.monotonic_ns()
+                if stage.retry_end_ns is None:
+                    stage.retry_end_ns = now + MAX_RELEASE_RETRY_NS
+                if now < stage.retry_end_ns:
+                    stage.retry_after_ns = min(now + NS_PER_MS, stage.retry_end_ns)
+                    counts["socket_deferrals"] += 1
+                    return False
             counts["dropped_socket"] += 1
         else:
             counts["forwarded"] += 1
+        return True
 
     def reply(self, response):
         line = (json.dumps(response, separators=(",", ":")) + "\n").encode("ascii")
@@ -225,12 +259,17 @@ class Proxy:
             self.stage.counters[direction]["dropped_transition"] += 1
         self.pending.clear()
 
+    def snapshot(self, now_ns, now_ms):
+        # Mappings survive mode changes. Only report the count, never addresses.
+        return dict(self.stage.snapshot(now_ns, now_ms),
+                    sources=len(self.clients), capacity=MAX_CLIENTS)
+
     def switch(self, mode, direction, value, now_ns, now_ms):
         self.discard_pending()
-        previous = self.stage.snapshot(now_ns, now_ms)
+        previous = self.snapshot(now_ns, now_ms)
         self.stage = Stage(now_ns, now_ms, mode, direction, value)
         self.reply({"event": "mode", "previous": previous,
-                    "current": self.stage.snapshot(now_ns, now_ms)})
+                    "current": self.snapshot(now_ns, now_ms)})
 
     def parse_mode(self, words):
         if words == [b"mode", b"none"]:
@@ -251,6 +290,8 @@ class Proxy:
             direction = words[2].decode("ascii")
             if words[1] == b"drop-video" and value > 0:
                 return "drop-video", direction, value
+            if words[1] == b"hold-video" and 1 <= value <= MAX_VIDEO_HOLD_MS:
+                return "hold-video", direction, value
             if words[1] == b"jitter" and value <= MAX_JITTER_MS:
                 return "jitter", direction, value
             if words[1] == b"rate" and value > 0:
@@ -265,7 +306,7 @@ class Proxy:
             self.switch(*mode, now_ns, now_ms)
         elif words in ([b"stats"], [b"quit"]):
             self.reply({"event": words[0].decode("ascii"),
-                        "current": self.stage.snapshot(now_ns, now_ms)})
+                        "current": self.snapshot(now_ns, now_ms)})
             return words == [b"quit"]
         else:
             self.reply({"event": "error", "error": "invalid command"})
@@ -303,7 +344,7 @@ class Proxy:
                 if not self.output or timeout <= 0:
                     return
             elif self.pending:
-                timeout = max(0, self.pending[0][0] - time.monotonic_ns()) / 1_000_000_000
+                timeout = max(0, self.next_release() - time.monotonic_ns()) / 1_000_000_000
             # Control wins over already-ready UDP work when a new stage begins.
             ready = self.events.select(timeout)
             for key, _ in sorted(ready, key=lambda event: event[0].fd != self.input_fd):

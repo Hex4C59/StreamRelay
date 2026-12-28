@@ -51,23 +51,27 @@ def ready(process):
     return int(match[1]), int(match[2]), int(match[3])
 
 
-def control(port, method, path, form=None):
+def control(port, method, path, form=None, secret=SECRET):
     data = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(f"http://{HOST}:{port}{path}", data=data, method=method,
-                                 headers={"X-Control-Token": SECRET})
+                                 headers={"X-Control-Token": secret})
+    # These fixtures address only the child on loopback. Never send test
+    # credentials through a proxy inherited from the development shell.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with opener.open(req, timeout=3) as resp:
             return resp.status, json.loads(resp.read().decode())
     except urllib.error.HTTPError as err:
         return err.code, json.loads(err.read().decode())
 
 
-def register(control_port, token, stream_key, purpose, expires_at_ms):
+def register(control_port, token, stream_key, purpose, expires_at_ms, scope=None):
     return control(control_port, "POST", "/control/v1/grants", {
         "token": token,
         "stream_key": stream_key,
         "purpose": purpose,
         "expires_at_ms": str(expires_at_ms),
+        **({"scope": scope} if scope is not None else {}),
     })
 
 
@@ -132,6 +136,136 @@ def wait_until(predicate, timeout=3.0, interval=0.05):
 
 
 class RtcProcessTest(unittest.TestCase):
+    def test_four_streams_shared_ssrc_ac3(self):
+        with socket.socket() as probe:
+            probe.bind((HOST, 0))
+            port = probe.getsockname()[1]
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--control-port", str(port), "--control-token", SECRET, "--rtc-port", "0") as proc, \
+                contextlib.ExitStack() as stack:
+            _, _, udp = ready(proc)
+            keys = ["__defaultVhost__/rtc/flow" + str(i) for i in range(4)]
+            peers, credentials = {}, {}
+            expiry = int(time.time() * 1000) + 60000
+            for i, key in enumerate(keys):
+                for j in range(4):
+                    role = "publish" if i == j else "listen"
+                    s = peers[i, j] = stack.enter_context(open_peer(udp))
+                    value = credentials[i, j] = f"case-ac3-{i}-{j}"
+                    self.assertEqual(register(port, value, key, "rtc_"+role, expiry, "four")[0], 200)
+                    self.assertEqual(hello_ok(s, key, value, role), b"HELLO_OK\n")
+                    if i != j:
+                        self.assertEqual(hello_ok(s, keys[j], value, role), b"HELLO_DENIED\n")
+            self.assertEqual(len({p.getsockname() for p in peers.values()}), 16)
+            generations = set()
+            # Same SSRC across all streams, independently marked payloads.
+            for i, key in enumerate(keys):
+                state = rtc_state(port, key)
+                self.assertEqual((state["publishers"], state["subscribers"]), (1, 3))
+                generations.add(state["generation"])
+                video = rtp_packet(96 | 128, 3000, 300+i) + bytes([i])
+                audio = rtp_packet(97, 1024, 500+i)[:8] + b"aud1" + bytes([i]*4)
+                sr = bytes.fromhex("80 c8 00 06 deadbeef 01020304 05060708 00015f90 00000001 00000004")
+                for packet in (video, audio, sr[:-1]+bytes([i+5])):
+                    peers[i, i].send(packet)
+                    for j in range(4):
+                        if i != j:
+                            self.assertEqual(recv_status(peers[i, j]), packet)
+            self.assertEqual(len(generations), 4)
+            for i in range(4):
+                for delta in (1, 2, 3):
+                    j = (i+delta) % 4
+                    sender = bytes([1, 2, i, j])
+                    rr = bytes.fromhex("81 c9 00 07") + sender + bytes.fromhex(
+                        "deadbeef 08000001 00010002 00000003 03040506 00010000")
+                    nack = bytes.fromhex("81 cd 00 03") + sender + bytes.fromhex("deadbeef ffff0001")
+                    feedback = [rr, nack, nack[:8]+b"aud1"+nack[12:]]
+                    if delta == 1:
+                        feedback.append(bytes.fromhex("81 ce 00 02")+sender+bytes.fromhex("deadbeef"))
+                    for packet in feedback:
+                        peers[i, j].send(packet)
+                        self.assertEqual(recv_status(peers[i, i]), packet)
+            # No cross-stream leftovers or feedback sent to listeners.
+            with selectors.DefaultSelector() as sel:
+                for p in peers.values():
+                    sel.register(p, selectors.EVENT_READ)
+                for item, _ in sel.select(0.08):
+                    self.assertEqual(item.fileobj.recv(256), b"KEEPALIVE\n")
+            status, result = control(port, "POST", "/control/v1/grants/revoke", {"token": credentials[1, 2]})
+            self.assertEqual((status, result["closed"]), (200, 1))
+            for i, key in enumerate(keys):
+                self.assertEqual(rtc_state(port, key)["subscribers"], 2 if i == 1 else 3)
+                packet = rtp_packet(96, seq=340+i)
+                peers[i, i].send(packet)
+                for j in range(4):
+                    if i != j and (i, j) != (1, 2):
+                        self.assertEqual(recv_status(peers[i, j]), packet)
+            with self.assertRaises(socket.timeout):
+                recv_status(peers[1, 2], 0.08)
+            status, result = control(port, "POST", "/control/v1/grants/revoke-group", {"scope": "four"})
+            self.assertEqual((status, result["closed"], result["revoked"]), (200, 15, 15))
+            for (i, j), p in peers.items():
+                role = "publish" if i == j else "listen"
+                self.assertEqual(hello_ok(p, keys[i], credentials[i, j], role), b"HELLO_DENIED\n")
+            for key in keys:
+                state = rtc_state(port, key)
+                self.assertEqual((state["publishers"], state["subscribers"]), (0, 0))
+            _, result = control(port, "GET", "/control/v1/grants/stats")
+            self.assertEqual((result["active"], result["rtc_endpoints"], result["revoked"]), (0, 0, 16))
+
+    def test_exact_group_recovery_ac2(self):
+        with socket.socket() as probe:
+            probe.bind((HOST, 0))
+            port = probe.getsockname()[1]
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--control-port", str(port), "--control-token", SECRET, "--rtc-port", "0") as proc:
+            _, _, udp = ready(proc)
+            key, other = "__defaultVhost__/rtc/p", "__defaultVhost__/rtc/q"
+            expiry = int(time.time() * 1000) + 60000
+            group = "audience:L1"
+            revoke = "/control/v1/grants/revoke-group"
+            stats = "/control/v1/grants/stats"
+            for i, (stream, role, scope) in enumerate([
+                (key, "rtc_publish", group), (key, "rtc_listen", group),
+                (key, "watch", group), (other, "rtc_publish", group+"0"),
+                (other, "rtc_listen", None)
+            ]):
+                self.assertEqual(register(port, TOKENS[i], stream, role, expiry, scope)[0], 200)
+            with contextlib.ExitStack() as stack:
+                pub, sub, safe_pub, safe_sub = [stack.enter_context(open_peer(udp)) for _ in range(4)]
+                for sock, stream, index, role in [(pub, key, 0, "publish"), (sub, key, 1, "listen"),
+                                                   (safe_pub, other, 3, "publish"), (safe_sub, other, 4, "listen")]:
+                    self.assertEqual(hello_ok(sock, stream, TOKENS[index], role), b"HELLO_OK\n")
+                self.assertEqual(control(port, "POST", revoke, {"scope": group}, "incorrect")[0], 403)
+                code, summary = control(port, "GET", stats+"?scope=audience%3AL1")
+                self.assertEqual(code, 200)
+                self.assertEqual((summary["active"], summary["rtc_publish"], summary["rtc_listen"],
+                                  summary["watch"], summary["rtc_endpoints"]), (3, 1, 1, 1, 2))
+                for invalid in ("", "*", "bad scope", "x"*129, "not\x00text"):
+                    self.assertEqual(control(port, "POST", revoke, {"scope": invalid})[0], 400)
+                    self.assertEqual(register(port, "unused", key, "watch", expiry, invalid)[0], 400)
+                self.assertEqual(control(port, "POST", revoke, {})[0], 400)
+                self.assertEqual(control(port, "GET", stats+"?scope=")[0], 400)
+                self.assertEqual(control(port, "POST", revoke, {"scope": group, "extra": "x"})[0], 400)
+                self.assertEqual(control(port, "GET", revoke+"?scope=abc")[0], 405)
+                self.assertEqual(register(port, TOKENS[0], key, "rtc_publish", expiry, group+"0")[0], 400)
+                for n in (3, 0):
+                    status, body = control(port, "POST", revoke, {"scope": group})
+                    self.assertEqual(status, 200)
+                    self.assertEqual((body["revoked"], body["closed"]), (n, 2 if n else 0))
+                active = rtc_state(port, key)
+                self.assertEqual((active["publishers"], active["subscribers"]), (0, 0))
+                self.assertEqual(hello_ok(pub, key, TOKENS[0], "publish"), b"HELLO_DENIED\n")
+                self.assertEqual(hello_ok(sub, key, TOKENS[1], "listen"), b"HELLO_DENIED\n")
+                self.assertEqual(register(port, TOKENS[1], key, "rtc_listen", expiry, group)[0], 400)
+                safe_pub.sendall(rtp_packet())
+                self.assertEqual(recv_rtp(safe_sub), rtp_packet())
+                code, summary = control(port, "GET", stats)
+                self.assertEqual(code, 200)
+                self.assertEqual((summary["active"], summary["revoked"], summary["rtc_endpoints"]), (2, 3, 2))
+                self.assertFalse(any(s in str(summary) for s in ALL_SECRETS + (group,)))
+
+
     def test_hello_auth_fanout_revoke_and_redaction(self):
         control_port = 1988
         with child(SERVER, "--rtmp", "--http-port", "0", "--control-port", str(control_port),

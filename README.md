@@ -1,5 +1,13 @@
 # StreamRelay · 高性能多协议流媒体分发与边缘回源服务器
 
+## C4.4～C4.6 回环授权与多流验证
+
+[独立四预设与五端联合报告](docs/rtc-multistream.md)给出接口、隔离复跑方法与实测结果。暂存视频放行时的非阻塞发送已补上有界重试，同场景复验通过。C4.4～C4.6 已于 2026-12-28 验收并归档。
+
+[归档任务记录](openspec/changes/archive/2026-12-28-verify-rtc-multistream/tasks.md)与[归档方案](openspec/changes/archive/2026-12-28-verify-rtc-multistream/design.md)区分独立进程测试与下游联合实测。客户端无需链接媒体服务器。新旧版本切换前排空旧票，旧版登记的票没有分组。
+
+在原有带 X-Control-Token 的回环 HTTP 控制口，POST /control/v1/grants 可选表单字段 `scope`，长度 1～128，仅允许英文字母、数字和 `_.:-`。相同票不能换组。POST /control/v1/grants/revoke-group 仅接受单个 scope，按完整值匹配，响应 revoked 和 closed 分别为首次标记撤销数、已投递的关闭请求数。重复操作返回零。GET /control/v1/grants/stats 可选同名查询参数，返回 active、revoked、expired、各用途有效数及 rtc_endpoints。未分组票只支持按票撤销。无通配符或批量全选。
+
 面向 Linux 的 C++17 直播服务器，参考 SRS 和 ZLMediaKit 的核心链路。目标是一次接入 H.264/AAC 直播流，向多路 HTTP-FLV 和 HLS 观众分发，并让边缘节点按需从源站拉流。协议解析与封装全部手写，禁止调用 FFmpeg 命令行或使用外部流媒体库代替实现。
 
 **M0–M3.2 独立里程碑全部验收归档**　Linux 主程序支持 Origin（`--rtmp` / `--role origin`）与 Edge（`--role edge --origin <host:port>`）两种部署模式：Origin 接收 RTMP 推流并经有界分级内存池（`64 MiB` 硬上限）、H.264/AAC 解帧与 GOP 缓存在同一 `--http-port` 上并行提供基于 `sendmsg` 零拷贝分散写的 HTTP-FLV（含慢读高低水位 `128 KiB / 512 KiB` 按 GOP 跳帧恢复与 `2 MiB` 硬上限/超时隔离）与手写 188 字节 MPEG-TS 内存 HLS 播放；Edge 仅监听 `--http-port`，实现按需回源、Singleflight 合并、并发上限控制、退避抖动、宽限期重入与旧代次隔离；经 M3.2 自研 `epoll` 压测工具实测，单流 1,000 路持续读流稳定出口 `1008.24 Mbps`、RSS 峰值 `13.46 MiB`、TTFF P95 `7.81 ms`，Origin-Edge 千级并发回源建连数严格为 `1`。
@@ -100,7 +108,7 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 - 每单调秒每端点最多 64、每流最多 128 报，视频 PLI 每流至少间隔 500 ms；超限只计内部诊断。RTCP 不触发 `receiving`、不增加 `rtp_packets`。**原包补发由发布端负责**，补发 RTP 仍计数并扇出，订阅端自行去重。服务端不缓存媒体、不生成报告。
 - 先升级到支持 C4.3 RTCP 的本服务，再升级发布/订阅端；旧端仅 RTP 可继续运行，不保证反馈可用。接管应使用新 SSRC，裸 RTCP 不含代次。票据、启动参数与控制 API 不变，明文仅用于可信隔离环境。
 
-**测试工具**：在 Linux 本仓根用 `python3 -I -B tools/rtc_impairment.py --port <回环RTC端口> --seed 43`，客户端仅把 RTC 地址改到输出的 `READY <端口>`。仅绑定/转至 127.0.0.1，最多 8 对来源、1024 个待发包。stdin 每行一条 `mode none`、`mode loss down 5`、`mode jitter down 50`、`mode rate up 800`、`mode drop-video up 1`、`mode outage`、`stats` 或 `quit`；单向模式支持 `up`（客户端发往服务）/`down`，依次按百分比、均匀随机延迟上限 ms、UDP 负载 kbps 或 PT96 包数作用于 RTP。限带排队上限 100 ms，空闲可发一个更慢的单包。短断双向阻断所有报文 1 秒。阶段切换丢旧积压，统计见 JSON `previous`/`current`，`forwarded` 只表示内核接受发送。EOF 退出；不改系统网络，生产程序不调用工具。
+**测试工具**：在 Linux 本仓根用 `python3 -I -B tools/rtc_impairment.py --port <回环RTC端口> --seed 43`，客户端仅把 RTC 地址改到输出的 `READY <端口>`。仅绑定/转至 127.0.0.1，最多 8 对来源、1024 个待发包。stdin 每行一条 `mode none`、`mode loss down 5`、`mode jitter down 50`、`mode rate up 800`、`mode drop-video up 1`、`mode outage`、`stats` 或 `quit`；单向模式支持 `up`（客户端发往服务）/`down`，依次按百分比、均匀随机延迟上限 ms、UDP 负载 kbps 或 PT96 包数作用于 RTP。限带排队上限 100 ms，空闲可发一个更慢的单包。短断双向阻断所有报文 1 秒。来源映射保留到进程退出。每次统计同时给出 `sources` 实占数与 `capacity` 上限。十六端点场景只让目标发布端使用代理，其他端点直连。阶段切换丢旧积压，统计见 JSON `previous`/`current`，`forwarded` 只表示内核接受发送。EOF 退出；不改系统网络，生产程序不调用工具。
 
 **验证边界**：[独立与联合记录](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/tasks.md#验证记录)分开留证。独立测试先用通用 UDP 对端核对反馈路由和撤权，联合回环再由两个 LiveMesh 客户端验证实际补包、调码与持续播放。联合自动化使用合成源、无头渲染和虚拟音频时钟，不代表隔离局域网或设备已测；现场清单由 LiveMesh README 维护，本工具不能注入非回环链路。
 

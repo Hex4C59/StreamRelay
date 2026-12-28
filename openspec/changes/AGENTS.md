@@ -8,6 +8,7 @@
 | :--- | :--- | :--- |
 | `AGENTS.md` | 文件 | 目录索引与维护约定 |
 | [`archive/`](archive/AGENTS.md) | 目录 | 已归档的历史变更 |
+| [`2026-12-28-verify-rtc-multistream/`](archive/2026-12-28-verify-rtc-multistream/AGENTS.md) | 目录 | C4.4～C4.6 多流隔离与回环验证（已验收） |
 
 ## 模块约束
 

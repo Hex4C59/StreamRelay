@@ -23,6 +23,14 @@ constexpr std::size_t kMaxHeaderBytes = 8 * 1024;
 constexpr std::size_t kMaxBodyBytes = 4 * 1024;
 constexpr int kIoTimeoutMs = 2000;
 
+bool valid_scope(std::string_view scope) {
+    return !scope.empty() && scope.size() <= 128 &&
+           std::all_of(scope.begin(), scope.end(), [](unsigned char c) {
+               return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':';
+           });
+}
+
 std::string_view trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
@@ -191,9 +199,9 @@ std::size_t GrantStore::close_connections_locked(Entry& entry, std::string_view 
 }
 
 bool GrantStore::register_grant(std::string_view token, std::string_view stream_key,
-                                Purpose purpose, std::int64_t expires_at_ms) {
+                                Purpose purpose, std::int64_t expires_at_ms, std::string_view scope) {
     if (token.empty() || token.size() > 256 || stream_key.empty() || stream_key.size() > 512 ||
-        expires_at_ms <= now_ms()) {
+        expires_at_ms <= now_ms() || (!scope.empty() && !valid_scope(scope))) {
         return false;
     }
     const std::uint64_t key = hash_token(token);
@@ -202,10 +210,11 @@ bool GrantStore::register_grant(std::string_view token, std::string_view stream_
     if (it != entries_.end()) {
         // Repeated registration cannot extend the original lifetime or revive a revoked ticket.
         return !it->second.revoked && it->second.stream_key == stream_key &&
-               it->second.purpose == purpose;
+               it->second.purpose == purpose && it->second.scope == scope && it->second.expires_at_ms > now_ms();
     }
     Entry entry;
     entry.stream_key = std::string(stream_key);
+    entry.scope = std::string(scope);
     entry.purpose = purpose;
     entry.expires_at_ms = expires_at_ms;
     entries_.emplace(key, std::move(entry));
@@ -258,6 +267,62 @@ std::size_t GrantStore::revoke(std::string_view token) {
     if (it == entries_.end()) return 0;
     it->second.revoked = true;
     return close_connections_locked(it->second, "access_revoked");
+}
+
+GrantStore::RevokeResult GrantStore::revoke_group(std::string_view scope) {
+    RevokeResult result;
+    if (!valid_scope(scope)) return result;
+    // Serialize with authorize and retain tombstones just like a single revoke.
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& item : entries_) {
+        auto& entry = item.second;
+        if (entry.scope != scope || entry.revoked) continue;
+        entry.revoked = true;
+        ++result.revoked;
+        result.closed += close_connections_locked(entry, "access_revoked");
+    }
+    return result;
+}
+
+GrantStore::Counts GrantStore::counts(std::string_view scope) const {
+    Counts result;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = now_ms();
+    for (const auto& item : entries_) {
+        const auto& e = item.second;
+        if (!scope.empty() && e.scope != scope) continue;
+        if (e.purpose == Purpose::kRtcPublish || e.purpose == Purpose::kRtcListen)
+            result.rtc_endpoints += e.connections.size();
+        if (e.expires_at_ms <= now) { ++result.expired; continue; }
+        if (e.revoked) { ++result.revoked; continue; }
+        ++result.active;
+        switch (e.purpose) {
+        case Purpose::kPublish: ++result.publish; break;
+        case Purpose::kWatch: ++result.watch; break;
+        case Purpose::kRelay: ++result.relay; break;
+        case Purpose::kRtcPublish: ++result.rtc_publish; break;
+        case Purpose::kRtcListen: ++result.rtc_listen; break;
+        }
+    }
+    return result;
+}
+
+bool GrantStore::can_release_media(std::string_view stream_key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = now_ms();
+    bool retired = false;
+    for (const auto& item : entries_) {
+        const auto& e = item.second;
+        if (e.stream_key != stream_key) continue;
+        if (e.purpose == Purpose::kPublish) {
+            // A same-key legacy publisher has no opt-in, even after revocation.
+            if (e.scope.empty()) return false;
+            if (e.revoked) retired = true;
+        }
+        if (!e.revoked && e.expires_at_ms > now &&
+            (e.purpose == Purpose::kPublish || e.purpose == Purpose::kWatch)) return false;
+    }
+    return retired;
 }
 
 std::size_t GrantStore::sweep_expired() {
@@ -495,11 +560,38 @@ void ControlServer::handle_client(int fd) {
             const auto parsed = std::from_chars(expires_it->second.data(), end, expires_at);
             valid = parsed.ec == std::errc{} && parsed.ptr == end;
         }
-        if (!valid || !grants_->register_grant(token_it2->second, key_it->second, purpose, expires_at)) {
+        const auto group = params.find("scope");
+        std::string_view scope;
+        if (group != params.end()) {
+            scope = group->second;
+            valid = valid && valid_scope(scope);
+        }
+        if (!valid || !grants_->register_grant(token_it2->second, key_it->second, purpose, expires_at, scope)) {
             response = http_response(400, "Bad Request", json_error("bad_request", "invalid grant"));
         } else {
             response = http_response(200, "OK", "{\"ok\":true}");
         }
+    } else if (method == "POST" && path == "/control/v1/grants/revoke-group") {
+        const auto group = params.find("scope");
+        if (params.size() != 1 || group == params.end() || !valid_scope(group->second))
+            return bad_request("invalid scope");
+        const auto result = grants_->revoke_group(group->second);
+        response = http_response(200, "OK", "{\"ok\":true,\"revoked\":" + std::to_string(result.revoked) +
+                                 ",\"closed\":" + std::to_string(result.closed) + "}");
+    } else if (method == "GET" && path == "/control/v1/grants/stats") {
+        const auto group = params.find("scope");
+        if (!params.empty() && (params.size() != 1 || group == params.end() || !valid_scope(group->second)))
+            return bad_request("invalid scope");
+        const auto counts = grants_->counts(group == params.end() ? std::string_view{} : group->second);
+        response = http_response(200, "OK", "{\"ok\":true,\"active\":" + std::to_string(counts.active) +
+            ",\"revoked\":" + std::to_string(counts.revoked) +
+            ",\"expired\":" + std::to_string(counts.expired) +
+            ",\"publish\":" + std::to_string(counts.publish) +
+            ",\"watch\":" + std::to_string(counts.watch) +
+            ",\"relay\":" + std::to_string(counts.relay) +
+            ",\"rtc_publish\":" + std::to_string(counts.rtc_publish) +
+            ",\"rtc_listen\":" + std::to_string(counts.rtc_listen) +
+            ",\"rtc_endpoints\":" + std::to_string(counts.rtc_endpoints) + "}");
     } else if (method == "POST" && path == "/control/v1/grants/revoke") {
         const auto token_it2 = params.find("token");
         if (token_it2 == params.end() || token_it2->second.empty()) {
@@ -511,6 +603,7 @@ void ControlServer::handle_client(int fd) {
         }
     } else if (path == "/control/v1/streams" || path == "/control/v1/rtc/sessions" ||
                path == "/control/v1/grants" || path == "/control/v1/grants/revoke" ||
+               path == "/control/v1/grants/stats" || path == "/control/v1/grants/revoke-group" ||
                (method != "GET" && method != "POST")) {
         response = http_response(405, "Method Not Allowed", json_error("method_not_allowed", "method not allowed"));
     } else {

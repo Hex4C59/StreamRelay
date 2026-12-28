@@ -58,20 +58,34 @@ class GrantStore {
 public:
     struct Entry {
         std::string stream_key;
+        std::string scope;
         Purpose purpose = Purpose::kWatch;
         std::int64_t expires_at_ms = 0;
         bool revoked = false;
         std::vector<std::pair<std::uint64_t, AsyncPostTaskFn>> connections;
     };
 
+    struct RevokeResult { std::size_t revoked = 0, closed = 0; };
+    struct Counts {
+        std::size_t active = 0, revoked = 0, expired = 0;
+        std::size_t publish = 0, watch = 0, relay = 0;
+        std::size_t rtc_publish = 0, rtc_listen = 0, rtc_endpoints = 0;
+    };
+
     bool register_grant(std::string_view token, std::string_view stream_key, Purpose purpose,
-                        std::int64_t expires_at_ms);
+                        std::int64_t expires_at_ms, std::string_view scope = {});
     bool verify(std::string_view token, std::string_view stream_key, Purpose purpose);
     // Validate and register under the same lock as revoke/expiry, before admitting media.
     [[nodiscard]] bool authorize(std::string_view token, std::string_view stream_key,
                                  Purpose purpose, const SessionContext& ctx);
     void detach(std::string_view token, std::uint64_t connection_id);
     std::size_t revoke(std::string_view token);
+    // Empty scope never matches a revocation. An unfiltered count is read-only.
+    RevokeResult revoke_group(std::string_view scope);
+    Counts counts(std::string_view scope = {}) const;
+    // A scoped publisher explicitly retired this key and no ordinary
+    // publisher or viewer has a current grant. This does not revoke access.
+    bool can_release_media(std::string_view stream_key) const;
     std::size_t sweep_expired();
     std::size_t size() const;
 

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +48,10 @@ public:
 
     void on_publish_start(const std::string& stream_key, std::uint64_t generation);
     void on_publish_stop(const std::string& stream_key, std::uint64_t generation);
+
+    // Only releases payloads from stopped generations selected by the caller.
+    // Existing readers own immutable shared data independently of the window.
+    std::size_t release_stopped_if(const std::function<bool(const std::string&)>& eligible);
 
     media::DemuxStatus on_video_tag(const std::string& stream_key, std::uint64_t generation,
                                     std::uint32_t ts32, const std::uint8_t* data, std::size_t size);

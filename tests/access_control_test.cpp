@@ -165,6 +165,29 @@ TEST(AccessControlTest, GrantVerifyRevokeAndExpire) {
     EXPECT_TRUE(store.verify("pub-token", "__defaultVhost__/live/demo", Purpose::kPublish));
 }
 
+TEST(AccessControlTest, RetireOnlyScopedPublicationsWithNoLiveViewersAC7) {
+    GrantStore grants;
+    const auto until = now_ms() + 60000;
+    const std::string key = "v/live/isolated";
+    ASSERT_TRUE(grants.register_grant("scope-p", key, Purpose::kPublish, until, "session"));
+    ASSERT_TRUE(grants.register_grant("independent", key, Purpose::kWatch, until));
+    EXPECT_FALSE(grants.can_release_media(key));
+    grants.revoke_group("session");
+    EXPECT_FALSE(grants.can_release_media(key));
+    grants.revoke("independent");
+    EXPECT_TRUE(grants.can_release_media(key));
+    EXPECT_FALSE(grants.can_release_media("v/live/isolated-extra"));
+    ASSERT_TRUE(grants.register_grant("next", key, Purpose::kPublish, until, "next"));
+    EXPECT_FALSE(grants.can_release_media(key));
+    ASSERT_TRUE(grants.register_grant("other", "other", Purpose::kPublish, until));
+    grants.revoke("other");
+    EXPECT_FALSE(grants.can_release_media("other"));
+    grants.revoke_group("next");
+    ASSERT_TRUE(grants.register_grant("legacy", key, Purpose::kPublish, until));
+    grants.revoke("legacy");
+    EXPECT_FALSE(grants.can_release_media(key));  // old scopes cannot retire a legacy publication
+}
+
 TEST(AccessControlTest, ControlEndpointAuthIdempotencyAndStateQuery) {
     auto grants = std::make_shared<GrantStore>();
     const auto port = free_port();

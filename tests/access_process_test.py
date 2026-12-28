@@ -52,15 +52,17 @@ def child(*argv, **options):
             process.wait(timeout=5)
 
 
-def ready(process):
+def ready(process, rtc=False):
     with selectors.DefaultSelector() as events:
         events.register(process.stdout, selectors.EVENT_READ)
         if not events.select(timeout=5):
             raise TimeoutError("no startup result")
     line = process.stdout.readline()
     pattern = (rb"READY rtmp://" + HOST.replace(".", r"\.").encode() + rb":(\d+) "
-               + b"http" + rb"://" + HOST.replace(".", r"\.").encode() + rb":(\d+)\n")
-    match = re.fullmatch(pattern, line)
+               + b"http" + rb"://" + HOST.replace(".", r"\.").encode() + rb":(\d+)")
+    if rtc:
+        pattern += rb" rtc\.udp://127\.0\.0\.1:([1-9]\d*)"
+    match = re.fullmatch(pattern + rb"\n", line)
     if not match or int(match[1]) == 0 or int(match[2]) == 0:
         raise AssertionError(f"unexpected startup line {line!r}")
     return (HOST, int(match[1])), (HOST, int(match[2]))
@@ -595,13 +597,13 @@ class AccessProcess(unittest.TestCase):
         if self._saved_env_token is not None:
             os.environ["STREAMRELAY_CONTROL_TOKEN"] = self._saved_env_token
 
-    def start_server(self, control_port):
+    def start_server(self, control_port, rtc=False):
         proc = subprocess.Popen(
             [SERVER, "--rtmp", "--port", "0", "--http-port", "0", "--workers", "2",
-             "--control-port", str(control_port), "--control-token", SECRET],
+             "--control-port", str(control_port), "--control-token", SECRET] + (["--rtc-port", "0"] if rtc else []),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.addCleanup(self.stop_server, proc)
-        rtmp_addr, http_addr = ready(proc)
+        rtmp_addr, http_addr = ready(proc, rtc)
         control_addr = (HOST, control_port)
         for _ in range(50):
             try:
@@ -705,6 +707,54 @@ class AccessProcess(unittest.TestCase):
         for token in TOKENS:
             self.assertNotIn(token.encode(), out + err)
         self.assertNotIn(SECRET.encode(), out + err)
+
+    def test_shutdown_with_rtc_worker_ac7(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                proc, *_ = self.start_server(self.free_port(), rtc=True)
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=6), 0)
+                self.finish_server(proc)
+
+    def test_scoped_stream_release_ac7(self):
+        proc, rtmp_addr, http_addr, addr = self.start_server(self.free_port(), rtc=True)
+        key = "__defaultVhost__/live/stage"
+        pub, pub_new, viewer, future = TOKENS[:4]
+        body = {"token": pub, "stream_key": key, "purpose": "publish",
+                "scope": "trial.1", "expires_at_ms": int(time.time() * 1000) + 60000}
+        self.assertEqual(control(addr, "POST", "/control/v1/grants", body)[0], 200)
+        self.assertEqual(register(addr, viewer, key, "watch")[0], 200)
+
+        def attach(token):
+            sock = socket.create_connection(rtmp_addr, 2)
+            self.addCleanup(sock.close)
+            rtmp_open_stream(sock, "live")
+            reply = rtmp_send_publish(sock, "stage?token=" + token)
+            self.assertIn(b"NetStream.Publish.Start", reply)
+            send_key_ready_frames(sock)
+            wait_for_state(addr, key, "ready", True)
+
+        playlist = "/live/stage.m3u8?token="
+        segment = "/live/stage/1.ts?token="
+        attach(pub)
+        self.assertEqual(http_get(http_addr, segment + viewer)[0], 200)
+        self.assertEqual(revoke(addr, pub)[0], 200)
+        wait_for_state(addr, key, "publishing", False)
+        # A still valid viewer can finish reading the stopped publication.
+        time.sleep(0.6)
+        self.assertEqual(http_get(http_addr, segment + viewer)[0], 200)
+        self.assertEqual(revoke(addr, viewer)[0], 200)
+        time.sleep(0.6)
+        self.assertEqual(register(addr, future, key, "watch")[0], 200)
+        self.assertEqual(http_get(http_addr, segment + future)[0], 404)
+        self.assertEqual(http_get(http_addr, playlist + future)[0], 404)
+        self.assertEqual(register(addr, pub_new, key, "publish")[0], 200)
+        attach(pub_new)
+        status, data = http_get(http_addr, playlist + future)
+        self.assertEqual(status, 200)
+        self.assertTrue(b"#EXT-X-DISCONTINUITY" in data)
+        self.assertEqual(http_get(http_addr, segment + future)[0], 404)
+        self.finish_server(proc)
 
     def test_ac02_ac03_ac04_ac05_ac06_ac09_full_lifecycle(self):
         proc, rtmp_addr, http_addr, control_addr = self.start_server(self.free_port())

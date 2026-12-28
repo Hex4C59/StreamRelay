@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <signal.h>
 #include <string>
 
 namespace streamrelay {
@@ -29,6 +30,9 @@ struct Options {
 };
 
 using TickCallback = std::function<void()>;
+
+// Call before starting auxiliary workers so only the signalfd consumes shutdown.
+sigset_t block_shutdown_signals();
 
 void serve(const Options& options, SessionFactory factory = make_echo_session_factory(),
            SessionFactory http_factory = {}, TickCallback on_tick = {},

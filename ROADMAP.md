@@ -1,5 +1,7 @@
 # StreamRelay 开发路线图
 
+**C4.4～C4.6 已于 2026-12-28 验收并归档。** 见[多流隔离、弱网和四预设报告](docs/rtc-multistream.md)与[归档任务](openspec/changes/archive/2026-12-28-verify-rtc-multistream/tasks.md)。
+
 **首个目标是让 OBS 推一份直播，VLC 和 flv.js 能先后加入，持续看到画面、听到声音。** 先在 Linux 上独立跑通这条链路，再通过 LiveMesh 验证播放地址交接。音视频始终由客户端直连 StreamRelay。
 
 **当前进度（2026-12-26）**　M0 工程基线[已验收](docs/baseline.md)，M1.1 [网络与进程生命周期](openspec/changes/archive/2026-12-21-add-network-lifecycle/tasks.md#验证记录)、M1.2 [RTMP 推流接入](openspec/changes/archive/2026-12-21-add-rtmp-ingest/tasks.md#验证记录)、M1.3 [音视频与中途加入](openspec/changes/archive/2026-12-21-add-media-gop-cache/tasks.md#验证记录)、M1.4 [HTTP-FLV 播放与慢读隔离](openspec/changes/archive/2026-12-22-add-http-flv-playback/tasks.md#验证记录)、M1.5 [真实单路独立验收](docs/m1.5-acceptance.md)（带已知缺口放行，见[归档记录](openspec/changes/archive/2026-12-23-verify-single-stream-playback/tasks.md#验证记录)）、M2.1 [多观众共享与慢读恢复](openspec/changes/archive/2026-12-23-add-pool-and-slow-reader-recovery/tasks.md#验证记录)、M2.2 [HLS 切片与播放](openspec/changes/archive/2026-12-23-add-hls-muxer-and-playback/tasks.md)、M3.1 [边缘按需回源与故障恢复](openspec/changes/archive/2026-12-23-add-edge-origin-relay/tasks.md)与 M3.2 [持续收流容量压测与调优](docs/m3.2-tuning-report.md)（[归档记录](openspec/changes/archive/2026-12-23-add-capacity-loadtest-and-tuning/tasks.md)）均已验收并归档，StreamRelay 独立路线图 M0–M3 全部收官。
@@ -113,14 +115,14 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 ### RTC 后续计划与 LiveMesh C4 联调
 
-[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)和[会话与撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)均已验收。下表引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)的编号，C4.3 已于 2026-12-26 验收，C4.4 以后仍属计划。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
+[最小转发](openspec/changes/archive/2026-12-25-add-rtp-sfu-forwarding/tasks.md)和[会话与撤权可靠性](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)均已验收。下表引用 [LiveMesh C4 路线图](../live-mesh/ROADMAP.md#c4-多人连麦)的编号，C4.3 已于 2026-12-26 验收，C4.4 至 C4.6 已于 2026-12-28 验收并归档。新增行为先在本仓库独立定规格、用通用对端验证，再记录联合结果。
 
 | 对应阶段 | StreamRelay 侧计划与验证重点 |
 | --- | --- |
 | LiveMesh C4.0（已验收，2026-12-26） | 完善 UDP 端点索引、重复 HELLO、保活与空闲清理，区分端点超时和票据失效。验证同键发布冲突、登记与撤权并发、旧代次清理、多流多订阅及长时间运行；重复接入不重复扇出，单端清理不误停其他端 |
 | LiveMesh C4.1～C4.2 | 核对 PT 96/97、数据报上限和端点接入约定。以独立样本验证 RTP 原样转发，再与两个 Windows 客户端联调；包计数不能替代远端解码、首帧和声音证据 |
 | LiveMesh C4.3（已验收，2026-12-26） | 已在原端口实现 SR 下行、RR/NACK/视频 PLI 上行，按流和端点限额，发布者补发。独立四预设、回环损伤工具与联合证据见[任务记录](openspec/changes/archive/2026-12-26-add-rtc-rtcp-forwarding/tasks.md) |
-| LiveMesh C4.4～C4.6 | 按流键和独立票据验证多发布流、多订阅端、单端撤权及批量清理。四端联调记录转发量、丢包、资源占用和恢复用时；不把 HTTP-FLV 容量结论套用到 RTC |
+| LiveMesh C4.4～C4.6（已验收，2026-12-28） | 同 SSRC 四流 16 端点、单票和精确分组撤权通过。独立四预设各 110/110。五端回环核对 12 条订阅、E 普通观看和 16 场释放，实测见[联合验证](docs/rtc-multistream.md#与-livemesh-的联合验证) |
 
 麦位审批和凭据分发归 LiveMesh，编解码、四宫格、设备控制与本地混音归客户端。StreamRelay 不依赖下游用户、房间或席位模型。
 

@@ -220,6 +220,7 @@ CliConfig parse_cli(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         auto cfg = parse_cli(argc, argv);
+        streamrelay::block_shutdown_signals();
         auto hub = std::make_shared<streamrelay::media::StreamHub>();
         auto hls = std::make_shared<streamrelay::hls::HlsManager>();
         std::shared_ptr<streamrelay::access::GrantStore> grants;
@@ -325,7 +326,17 @@ int main(int argc, char** argv) {
                 }
             };
 
-        auto on_tick = [hub]() { (void)hub->sweep_expired_waiters(); };
+        auto on_tick = [hub, hls, grants, rtc_enabled = cfg.has_rtc_port,
+                        next_release = std::chrono::steady_clock::time_point{}]() mutable {
+            (void)hub->sweep_expired_waiters();
+            if (!rtc_enabled || !grants) return;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_release) return;
+            next_release = now + std::chrono::milliseconds(200);
+            hls->release_stopped_if([&](const std::string& key) {
+                return grants->can_release_media(key);
+            });
+        };
 
         streamrelay::access::StreamStateQuery stream_state;
         if (grants) {

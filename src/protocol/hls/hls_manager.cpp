@@ -110,6 +110,37 @@ void HlsManager::on_publish_stop(const std::string& stream_key, std::uint64_t ge
     state.next_discontinuity = true;
 }
 
+std::size_t HlsManager::release_stopped_if(
+    const std::function<bool(const std::string&)>& eligible) {
+    std::vector<std::pair<std::string, std::uint64_t>> stopped;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& [key, state] : streams_) {
+            if (!state.active && !state.segments_by_seq.empty())
+                stopped.emplace_back(key, state.active_generation);
+        }
+    }
+    std::size_t released = 0;
+    for (const auto& [key, generation] : stopped) {
+        // Never enter the authorization registry under the HLS lock.
+        if (!eligible(key)) continue;
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = streams_.find(key);
+        if (it == streams_.end()) continue;
+        auto& state = it->second;
+        if (state.active || state.active_generation != generation || state.segments_by_seq.empty())
+            continue;
+        state.window.clear();
+        state.grace_order.clear();
+        state.segments_by_seq.clear();
+        state.demuxer.reset();
+        state.muxer = TsMuxer{};
+        // Preserve next_sequence and the discontinuity flag on a later publish.
+        ++released;
+    }
+    return released;
+}
+
 media::DemuxStatus HlsManager::on_video_tag(const std::string& stream_key,
                                             std::uint64_t generation, std::uint32_t ts32,
                                             const std::uint8_t* data, std::size_t size) {

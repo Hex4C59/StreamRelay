@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdexcept>
 #include <string>
@@ -71,15 +72,21 @@ Fd bind_listener_address(const std::string& ipv4, std::uint16_t port, std::uint1
 
 }  // namespace
 
-void serve(const Options& options, SessionFactory factory, SessionFactory http_factory,
-           TickCallback on_tick, std::shared_ptr<access::GrantStore> grants,
-           access::StreamStateQuery stream_state, access::RtcSessionStateQuery rtc_state) {
-    prepare_diagnostics();
+sigset_t block_shutdown_signals() {
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
-    checked(sigprocmask(SIG_BLOCK, &mask, nullptr), "block signals");
+    const int err = pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+    if (err != 0) throw std::system_error(err, std::generic_category(), "block signals");
+    return mask;
+}
+
+void serve(const Options& options, SessionFactory factory, SessionFactory http_factory,
+           TickCallback on_tick, std::shared_ptr<access::GrantStore> grants,
+           access::StreamStateQuery stream_state, access::RtcSessionStateQuery rtc_state) {
+    prepare_diagnostics();
+    const auto mask = block_shutdown_signals();
     Fd signals(checked(signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK), "signalfd"));
 
     std::uint16_t rtmp_port = 0;

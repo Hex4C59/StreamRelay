@@ -1,13 +1,16 @@
-"""AC-RTC-17: black-box coverage of the independent loopback UDP fixture."""
+"""AC-RTC-17: loopback UDP processes and controlled send backpressure."""
 from contextlib import ExitStack
+import errno
 import json
 import re
+import runpy
 import select
 import socket
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 
 TOOL = sys.argv.pop(1)
@@ -21,6 +24,106 @@ PLI = bytes.fromhex("81 ce 00 02 12 34 56 78 01 02 03 04")
 
 def video(seq):
     return VIDEO[:2] + seq.to_bytes(2, "big") + VIDEO[4:]
+
+
+class HeldBurstTest(unittest.TestCase):
+    """Deterministic clock and send errors, independent of kernel buffer sizes."""
+
+    def setUp(self):
+        module = runpy.run_path(TOOL)
+        cls = module["Proxy"]
+        self.proxy = object.__new__(cls)
+        self.proxy.pending = []
+        self.proxy.serial = 0
+        self.proxy.clients = {}
+        self.proxy.reply = lambda response: setattr(self, "reply", response)
+        self.now = 0
+        clock = mock.patch.object(module["time"], "monotonic_ns", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.stage = self.proxy.stage = module["Stage"](0, 0, "hold-video", "up", 800)
+        self.tx = mock.Mock()
+        self.counts = self.stage.counters["up"]
+
+    def queue(self, packet):
+        self.counts["received"] += 1
+        self.proxy.route("up", self.tx, packet)
+
+    def hold_then_block(self):
+        self.queue(video(1))
+        self.queue(video(2))
+        self.now = 800_000_000
+        self.tx.send.side_effect = BlockingIOError(errno.EAGAIN, "temporarily full")
+        self.proxy.release_due()
+
+    def test_blocked_head_stays_first_and_control_flows(self):
+        self.hold_then_block()
+        self.assertEqual(len(self.proxy.pending), 2)
+        self.assertEqual(self.counts["dropped_socket"], 0)
+        self.assertEqual(self.tx.send.call_count, 1)
+        self.tx.send.side_effect = None
+        self.queue(video(3))
+        self.queue(AUDIO)
+        self.proxy.route("down", self.tx, PLI, (HOST, 1000))
+        self.tx.sendto.assert_called_once_with(PLI, (HOST, 1000))
+        # Another ready event may call release_due before the retry timer.
+        self.now += 999_999
+        self.proxy.release_due()
+        self.assertEqual(self.tx.send.call_args_list, [mock.call(video(1)), mock.call(AUDIO)])
+        self.now += 1
+        self.proxy.release_due()
+        self.assertEqual(self.tx.send.call_args_list[2:], [mock.call(video(i)) for i in (1, 2, 3)])
+        self.assertFalse(self.proxy.pending)
+        self.assertEqual((self.counts["forwarded"], self.counts["received"], self.counts["delayed"]), (4, 4, 3))
+        self.assertEqual((self.counts["socket_deferrals"], self.counts["last_socket_errno"]), (1, errno.EAGAIN))
+
+    def test_expired_budget_is_per_burst_not_per_packet(self):
+        self.hold_then_block()
+        for _ in range(19):
+            self.now += 1_000_000
+            self.proxy.release_due()
+            self.assertEqual(len(self.proxy.pending), 2)
+        self.now += 1_000_000
+        self.proxy.release_due()
+        self.assertFalse(self.proxy.pending)
+        self.assertEqual((self.counts["dropped_socket"], self.counts["forwarded"]), (2, 0))
+        self.assertEqual(self.counts["socket_deferrals"], 20)
+        self.assertEqual(self.tx.send.call_count, 22)
+
+    def test_switch_counts_deferred_head_once(self):
+        self.hold_then_block()
+        self.proxy.switch("none", "both", 0, self.now, 800)
+        self.tx.send.side_effect = None
+        self.now += 2_000_000
+        self.proxy.release_due()
+        self.assertEqual((self.counts["dropped_transition"], self.counts["dropped_socket"]), (2, 0))
+        self.assertEqual(self.tx.send.call_count, 1)
+        up = self.reply["current"]["up"]
+        self.assertEqual((up["socket_deferrals"], up["last_socket_errno"]), (0, 0))
+
+    def test_permanent_error_and_non_held_packet_are_not_retried(self):
+        self.queue(video(1))
+        self.now = 800_000_000
+        self.tx.send.side_effect = ConnectionRefusedError(errno.ECONNREFUSED, "unavailable")
+        self.proxy.release_due()
+        self.assertFalse(self.proxy.pending)
+        self.assertEqual((self.counts["dropped_socket"], self.counts["last_socket_errno"]), (1, errno.ECONNREFUSED))
+        self.tx.send.side_effect = BlockingIOError(errno.EAGAIN, "full")
+        self.queue(AUDIO)
+        self.assertFalse(self.proxy.pending)
+        self.assertEqual((self.counts["dropped_socket"], self.counts["socket_deferrals"]), (2, 0))
+
+    def test_downlink_retries_sendto_with_original_address(self):
+        self.stage.direction = "down"
+        addr = (HOST, 1001)
+        self.proxy.route("down", self.tx, video(1), addr)
+        self.now = 800_000_000
+        self.tx.sendto.side_effect = [BlockingIOError(errno.EWOULDBLOCK, "retry"), None]
+        self.proxy.release_due()
+        self.now += 1_000_000
+        self.proxy.release_due()
+        self.assertEqual(self.tx.sendto.call_args_list, [mock.call(video(1), addr)] * 2)
+        self.assertEqual(self.stage.counters["down"]["forwarded"], 1)
 
 
 class ImpairmentTest(unittest.TestCase):
@@ -80,7 +183,73 @@ class ImpairmentTest(unittest.TestCase):
         self.assertEqual(client.recvfrom(65535), (b"HELLO_OK\n", self.address))
         return client, upstream
 
+    def test_hold_video_releases_in_order_only_in_selected_direction(self):
+        client, upstream = self.open_peer()
+        for direction in ("up", "down"):
+            sender, receiver = (client, self.server) if direction == "up" else (self.server, client)
+            target, opposite = (self.address, upstream) if direction == "up" else (upstream, self.address)
+            start = time.monotonic()
+            change = self.command(f"mode hold-video {direction} 320".encode())
+            self.assertEqual(change["event"], "mode")
+            stage = change["current"]
+            self.assertEqual(stage["resume_ms"], stage["start_ms"] + 320)
+            # Larger than a proxy read batch. The audio and feedback are
+            # barriers proving the proxy has already read the video.
+            packets = [video(seq) for seq in range(70)]
+            for packet in packets + [AUDIO, PLI, b"PING\n"]:
+                sender.sendto(packet, target)
+            receiver.sendto(VIDEO, opposite)
+            for packet in (AUDIO, PLI, b"PING\n"):
+                self.assertEqual(receiver.recvfrom(65535)[0], packet)
+            self.assertEqual(sender.recvfrom(65535)[0], VIDEO)
+            self.assertEqual(receiver.recvfrom(65535)[0], packets[0])
+            self.assertGreaterEqual(time.monotonic() - start, 0.310)
+            sender.sendto(video(70), target)
+            for packet in packets[1:] + [video(70)]:
+                self.assertEqual(receiver.recvfrom(65535)[0], packet)
+            end = self.command(b"mode none")["previous"]
+            counts = end[direction]
+            self.assertGreaterEqual(counts["delayed"], 70)
+            self.assertEqual((counts["received"], counts["forwarded"]), (74, 74))
+            self.assertEqual(end["down" if direction == "up" else "up"]["delayed"], 0)
+
+    def test_hold_video_releases_a_full_payload_burst(self):
+        client, _ = self.open_peer()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        self.server.settimeout(2)
+        packets = [video(i).ljust(1200, b"x") for i in range(170)]
+        self.assertEqual(self.command(b"mode hold-video up 800")["event"], "mode")
+        fences = 0
+        for first in range(0, len(packets), 16):
+            for packet in packets[first:first + 16]:
+                client.sendto(packet, self.address)
+            # Keep intake below the receive buffer. Only release is bursty.
+            client.sendto(AUDIO, self.address)
+            self.assertEqual(self.server.recvfrom(65535)[0], AUDIO)
+            fences += 1
+        for packet in packets:
+            self.assertEqual(self.server.recvfrom(65535)[0], packet)
+        counts = self.command(b"mode none")["previous"]["up"]
+        self.assertEqual((counts["received"], counts["forwarded"]), (170 + fences,) * 2)
+        self.assertEqual((counts["delayed"], counts["dropped_socket"]), (170, 0))
+        self.assertLessEqual(counts["socket_deferrals"], 20)
+        self.assertEqual(counts["last_socket_errno"], errno.EAGAIN if counts["socket_deferrals"] else 0)
+
+    def test_hold_validation_and_early_switch(self):
+        client, _ = self.open_peer()
+        for value in (b"0", b"1001", b"-1", b"0.5"):
+            self.assertEqual(self.command(b"mode hold-video up " + value)["event"], "error")
+        for value in (b"1", b"1000"):
+            self.assertEqual(self.command(b"mode hold-video up " + value)["event"], "mode")
+        client.sendto(VIDEO, self.address)
+        client.sendto(AUDIO, self.address)
+        self.assertEqual(self.server.recvfrom(65535)[0], AUDIO)
+        stage = self.command(b"mode none")["previous"]["up"]
+        self.assertEqual((stage["delayed"], stage["dropped_transition"], stage["forwarded"]), (1, 1, 1))
+
     def test_stage_protocol_and_cleanup(self):
+        empty = self.command(b"stats")["current"]
+        self.assertEqual((empty["sources"], empty["capacity"]), (0, 8))
         client, upstream = self.open_peer()
         self.assertEqual(self.command(b"stats")["current"]["up"]["forwarded"], 1)
         self.assertEqual(self.command(b"mode " + SECRET),
@@ -88,6 +257,8 @@ class ImpairmentTest(unittest.TestCase):
         change = self.command(b"mode none")
         self.assertEqual(change["event"], "mode")
         previous, current = change["previous"], change["current"]
+        for stage in (previous, current):
+            self.assertEqual((stage["sources"], stage["capacity"]), (1, 8))
         self.assertEqual(previous["mode"], "none")
         self.assertLessEqual(previous["start_ms"], previous["end_ms"])
         self.assertEqual(previous["end_ms"], current["start_ms"])
@@ -281,7 +452,9 @@ class ImpairmentTest(unittest.TestCase):
         for client, upstream in peers:
             client.sendto(b"PING\n", self.address)
             self.assertEqual(self.server.recvfrom(65535), (b"PING\n", upstream))
-        self.assertEqual(self.command(b"stats")["current"]["up"]["dropped_mapping"], 1)
+        full = self.command(b"stats")["current"]
+        self.assertEqual(full["up"]["dropped_mapping"], 1)
+        self.assertEqual((full["sources"], full["capacity"]), (8, 8))
 
     def test_delayed_datagram_heap_has_a_hard_packet_limit(self):
         client, upstream = self.open_peer()

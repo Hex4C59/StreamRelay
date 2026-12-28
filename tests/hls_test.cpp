@@ -282,6 +282,44 @@ TEST(HlsTest, AC03_AC04_TsMuxerPatPmtCrc32PesPcrAndContinuity) {
     EXPECT_EQ(vr.audio_pts[0], 1020ULL * 90ULL);
 }
 
+TEST(HlsTest, StoppedReleaseRechecksGenerationAndPreservesOutstandingReaderAC7) {
+    HlsManager mgr;
+    const std::string key = "v/live/isolated";
+    const auto cfg = make_avc_seq_header();
+    const auto idr = make_avc_frame(true, 1024, 0x12);
+    auto publish = [&](unsigned generation) {
+        mgr.on_publish_start(key, generation);
+        ASSERT_EQ(mgr.on_video_tag(key, generation, 0, cfg.data(), cfg.size()), media::DemuxStatus::kOk);
+        for (unsigned t : {0u, 2100u})
+            ASSERT_EQ(mgr.on_video_tag(key, generation, t, idr.data(), idr.size()), media::DemuxStatus::kOk);
+    };
+    publish(1);
+    auto in_flight = mgr.get_segment(key, 1);
+    ASSERT_TRUE(in_flight);
+    const auto original = *in_flight;
+    const auto all = [](const std::string&) { return true; };
+    EXPECT_EQ(mgr.release_stopped_if(all), 0u);
+    mgr.on_publish_stop(key, 1);
+    EXPECT_EQ(mgr.release_stopped_if([](const std::string&) { return false; }), 0u);
+    // Republish while authorizations are being checked outside the HLS lock.
+    EXPECT_EQ(mgr.release_stopped_if([&](const std::string&) {
+        publish(2);
+        mgr.on_publish_stop(key, 2);
+        return true;
+    }), 0u);
+    EXPECT_TRUE(mgr.get_playlist(key));
+    EXPECT_EQ(mgr.release_stopped_if(all), 1u);
+    EXPECT_EQ(mgr.release_stopped_if(all), 0u);
+    EXPECT_FALSE(mgr.get_segment(key, 1));
+    EXPECT_FALSE(mgr.get_playlist(key));
+    EXPECT_EQ(*in_flight, original);
+    publish(3);
+    ASSERT_TRUE(mgr.get_playlist(key));
+    EXPECT_NE(mgr.get_playlist(key)->find("#EXT-X-DISCONTINUITY"), std::string::npos);
+    EXPECT_GT(mgr.stream_stats(key)->current_media_sequence, 1u);
+    EXPECT_FALSE(mgr.get_segment(key, 1));
+}
+
 TEST(HlsTest, AC05_AC06_IdrSegmentationSlidingWindowAndGraceRetention) {
     HlsConfig cfg;
     cfg.target_duration_ms = 2000;
