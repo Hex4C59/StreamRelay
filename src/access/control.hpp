@@ -56,6 +56,8 @@ bool constant_time_equal(std::string_view a, std::string_view b);
 // Thread-safe registry of short-lived opaque media tickets and the connections using them.
 class GrantStore {
 public:
+    explicit GrantStore(std::string state_path = {});
+
     struct Entry {
         std::string stream_key;
         std::string scope;
@@ -65,7 +67,10 @@ public:
         std::vector<std::pair<std::uint64_t, AsyncPostTaskFn>> connections;
     };
 
-    struct RevokeResult { std::size_t revoked = 0, closed = 0; };
+    struct RevokeResult {
+        std::size_t revoked = 0, closed = 0;
+        bool committed = true;
+    };
     struct Counts {
         std::size_t active = 0, revoked = 0, expired = 0;
         std::size_t publish = 0, watch = 0, relay = 0;
@@ -74,12 +79,14 @@ public:
 
     bool register_grant(std::string_view token, std::string_view stream_key, Purpose purpose,
                         std::int64_t expires_at_ms, std::string_view scope = {});
+    bool renew_grant(std::string_view token, std::int64_t expires_at_ms);
     bool verify(std::string_view token, std::string_view stream_key, Purpose purpose);
     // Validate and register under the same lock as revoke/expiry, before admitting media.
     [[nodiscard]] bool authorize(std::string_view token, std::string_view stream_key,
                                  Purpose purpose, const SessionContext& ctx);
     void detach(std::string_view token, std::uint64_t connection_id);
     std::size_t revoke(std::string_view token);
+    RevokeResult revoke_with_status(std::string_view token);
     // Empty scope never matches a revocation. An unfiltered count is read-only.
     RevokeResult revoke_group(std::string_view scope);
     Counts counts(std::string_view scope = {}) const;
@@ -90,14 +97,20 @@ public:
     std::size_t size() const;
 
 private:
-    static std::uint64_t hash_token(std::string_view token);
+    static std::string token_digest(std::string_view token);
     static std::int64_t now_ms();
 
-    // Returns the number of connections closed by the revocation/expiration.
-    static std::size_t close_connections_locked(Entry& entry, std::string_view reason);
+    bool persist_locked() const;
+    void load_state();
+
+    // Move callbacks out while holding the authorization lock, then dispatch after unlocking.
+    static std::vector<AsyncPostTaskFn> take_connections_locked(Entry& entry);
+    static std::size_t dispatch_close_tasks(const std::vector<AsyncPostTaskFn>& tasks,
+                                            std::string_view reason);
 
     mutable std::mutex mutex_;
-    std::unordered_map<std::uint64_t, Entry> entries_;
+    std::string state_path_;
+    std::unordered_map<std::string, Entry> entries_;
 };
 
 struct ControlConfig {

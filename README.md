@@ -18,7 +18,7 @@ StreamRelay 独立构建和运行。下游应用边界见[架构设计](ARCHITEC
 
 ## 在 Linux 下编译和运行
 
-在项目根目录执行。WSL 可先执行 `cd /mnt/e/Projects/AudioVideo/StreamRelay`。开发预设需要 CMake 3.21+、GNU Make、GCC 和 Python 3.8+。每个新终端先将 `CACHE_ROOT` 设为源码树外的绝对目录（原生 Linux 可用 `export CACHE_ROOT="$HOME/.cache"`）。以下命令使用同一终端；预设在未设置缓存根时不可用。
+在项目根目录执行。WSL 可先执行 `cd /mnt/e/Projects/AudioVideo/StreamRelay`。所有构建均需 OpenSSL 3.0+ 的开发头文件、SSL 和 Crypto 库。开发预设还需要 CMake 3.21+、GNU Make、GCC 和 Python 3.8+。TLS 进程测试用 `openssl` 命令生成临时证书。每个新终端先将 `CACHE_ROOT` 设为源码树外的绝对目录（原生 Linux 可用 `export CACHE_ROOT="$HOME/.cache"`）。以下命令使用同一终端，预设在未设置缓存根时不可用。
 
 ```sh
 export CACHE_ROOT=/mnt/e/Cache  # WSL
@@ -69,6 +69,10 @@ cmake --build "$SR_BUILD/server" --parallel 4
 | `--rtc-port` | 0 至 65535，0 自动分配；须与 `--control-port` / `--control-token` 同时提供，UDP 监听与 `--listen` 同地址 | 无（关闭 RTC） |
 | `--rtc-idle-timeout-ms` | 1 至 3600000，仅可与 `--rtc-port` 同时使用（RTC 端点空闲超时毫秒） | 30000 |
 | `--origin-relay-token` | 非空不透明票据（仅 `--role edge` 可用，由 Origin 以 `purpose=relay` 登记） | 无（回源不带凭据） |
+| `--origin-tls` | 仅 Edge，显式启用 TLS 回源，必须同时提供 `--origin-ca` | 关闭 |
+| `--origin-ca` | 仅 Edge TLS，CA PEM 文件路径 | 无 |
+| `--origin-server-name` | 仅 Edge TLS，证书服务名或 IP 校验目标；省略时使用 `--origin` 主机 | `--origin` 主机 |
+| `--grant-state` | 仅与控制面一起使用的票据状态文件路径；保存摘要和授权元数据，不保存票据原文 | 关闭持久化 |
 
 启用 `--control-port` 与 `--control-token`（或仅设置环境变量配合 `--control-port`）后，RTMP 发布需携带 `publish` 票据，HTTP-FLV 与 HLS 播放列表/分片需携带 `watch` 票据（`?token=...` 查询参数，不参与流键规范化），Edge 回源 HTTP-FLV 可使用 `relay` 票据（`X-Relay-Token` 请求头，见下文“鉴权模式下的 Origin–Edge 回源”一节）。控制接口仅监听 `127.0.0.1:<control-port>`，所有请求需带 `X-Control-Token`，绑定失败时进程以非零状态退出。控制面接口与错误语义见[媒体访问控制规格](openspec/specs/media-access-control/spec.md)。
 
@@ -86,13 +90,29 @@ curl -X POST -H 'X-Control-Token: ctl-secret' \
 curl -H 'X-Control-Token: ctl-secret' \
   --get --data-urlencode 'stream_key=__defaultVhost__/live/demo' \
   http://127.0.0.1:1985/control/v1/streams
+# 续期仍有效的票据，不改变流键、用途或分组
+curl -X POST -H 'X-Control-Token: ctl-secret' \
+  --data-urlencode 'token=<opaque-ticket>' \
+  --data-urlencode "expires_at_ms=$(( $(date +%s%3N) + 1800000 ))" \
+  http://127.0.0.1:1985/control/v1/grants/renew
 # 撤销票据并关闭其活动连接
 curl -X POST -H 'X-Control-Token: ctl-secret' \
   --data-urlencode 'token=<opaque-ticket>' \
   http://127.0.0.1:1985/control/v1/grants/revoke
 ```
 
-未配置控制参数时，发布与播放入口保持原有开放行为，控制接口不监听。票据不持久化，重启后需重新登记。
+未配置控制参数时，发布与播放入口保持原有开放行为，控制接口不监听，且不会创建状态文件。配置 `--grant-state /var/lib/streamrelay/grants.state` 后，登记、续期、撤销和到期清扫会以临时文件写入、`fsync` 后原子替换。状态文件建议由服务用户预先创建并设置 `0600` 权限，备份时只复制已完成替换的正式文件。文件缺失、截断、篡改、字段越界或校验失败会以 `START_FAILED` 退出。可用下面的命令创建受保护的空状态文件：
+
+```sh
+umask 077
+printf 'STREAMRELAY_GRANTS_V1\nCOUNT 0\nCHECKSUM f1c5ef260f07188b000ee943320bccb22c8af47c91f45fba6793ebc46b0e94e0\n' \
+  > /var/lib/streamrelay/grants.state
+chmod 600 /var/lib/streamrelay/grants.state
+```
+
+状态文件只保存 SHA-256 票据摘要、流键、用途、分组、到期和撤销标记，无法从文件恢复票据原文。旧版本不识别该格式，回滚前应停服务并保留状态文件副本。
+
+续期接口 `POST /control/v1/grants/renew` 只接受 `token` 与新的 `expires_at_ms`，控制令牌错误仍返回 `403`。票据不存在、已过期、已撤销或新到期时间没有延长当前期限时返回 `403`，成功响应只返回新的到期时间，不回显票据。
 
 ### 最小 RTP/SFU 转发（可选）
 
@@ -153,7 +173,7 @@ python3 tools/rtc_peer.py recv 'rtc://127.0.0.1:1990/__defaultVhost__/rtc/demo?t
 - **Edge 本地观众鉴权独立**：Edge 自己的 `--control-port` / `--control-token` 用来登记和校验**本地观众**的 `watch` 票据，与 `--origin-relay-token` 互不干扰。四种组合均支持：Origin 鉴权 + Edge 透明分发（Edge 本地不开鉴权）、Origin 与 Edge 都开鉴权（两侧票据各自独立登记）、Origin 不鉴权 + Edge 鉴权、两者都不鉴权。Origin 未开鉴权时忽略 `X-Relay-Token`（与忽略 `?token=` 一致）。
 - **请求歧义与 `Host` 规则**：同时携带 `?token=` 和 `X-Relay-Token` 返回 `400 Bad Request`；重复 `X-Relay-Token` 返回 `400`；`X-Relay-Token` 用于 HLS 路径时若没有有效 `watch` 票据则返回 `403`。Edge 回源请求的 `Host` 头：默认流键（`__defaultVhost__`）写 `127.0.0.1:<上游端口>`（不会因 `--origin` 写域名而偏离默认 vhost），自定义域名 `vhost` 写该 `vhost:<上游端口>`，保证 Origin 端解析出的流键与 Edge 请求流键一致。
 - **撤销、到期与防打源冷却**：撤销或到期 `relay` 票据只会断开用该票据的活动回源连接（其他 `relay` 票据的回源和 `watch` 观众不受影响）。Origin 明确返回 `401`/`403` 表示凭据被拒绝时，Edge 进入固定 **3 秒冷却窗口**（`deny_cooldown`），期间该流的本地 HTTP-FLV / HLS 新请求立即返回 `503 Service Unavailable`（带完整 HTTP 状态行，已订阅但尚未就绪的观众同样立即收到 `503` 关闭），且**不发起上游重试、不延长冷却时间**；冷却结束且当前无在途拉流后，下一次观众请求才会重新尝试一次回源（所以补登记新票据后最多 3 秒即可自动恢复，无需重启 Edge）。上游 `404`/`504`/网络不可达仍按原有单计时器指数退避加抖动重试。已撤销但未过期的票据按 `GrantStore` 防复活规则不能用同名重新登记，换发新票据时需把 Edge `--origin-relay-token` 更新为新值。
-- **安全边界**：回源目前走明文 HTTP，`X-Relay-Token` 在链路上是明文 HTTP 头，仅适用于可信内网/VPC 或外部加密隧道，不要在不可信公网直接暴露。票据不持久化，Origin 重启后需要重新登记 `relay` 票据。
+- **安全边界**：默认回源仍是明文 HTTP。显式设置 `--origin-tls --origin-ca <ca.pem>` 后，Edge 使用 OpenSSL TLS 客户端、校验证书链和服务名，并在握手失败时直接终止回源，绝不降级为明文。TLS 模式下 `X-Relay-Token` 由加密连接承载，CA 文件必须由服务用户只读访问。未启用 TLS 时 `X-Relay-Token` 仍是明文 HTTP 头，只适用于可信内网/VPC 或外部加密隧道。`--origin-server-name` 可用于 Origin 地址是 IP 但证书 SAN 使用 DNS 名称的部署。票据是否跨重启保留由 `--grant-state` 决定。
 
 ```sh
 # 1) Origin 开启鉴权（监听所有网卡以便 Edge 连接）
@@ -174,10 +194,23 @@ curl -X POST -H 'X-Control-Token: origin-ctl-secret' \
   --control-port 1986 --control-token edge-ctl-secret
 ```
 
+### 跨主机 TLS 回源
+
+Origin 的 `--http-port` 提供明文 HTTP。使用 TLS 回源时，在 Origin 主机用 TLS 终止代理接收 Edge 的连接，再转发到本机回环 HTTP 端口。代理需要保留原始 `Host` 与 `X-Relay-Token`，关闭响应缓冲，并从日志中排除票据。控制端口仍限回环访问。
+
+例如，代理在内网地址的 8443 端口提供 SAN 为 `origin.test` 的证书。先在 Origin 登记该流的 `relay` 票据，再通过受保护的环境变量 `STREAMRELAY_ORIGIN_RELAY_TOKEN` 提供给 Edge。以下命令在 Edge 上执行，`ORIGIN_IP` 指向代理所在主机，`CA_PEM` 指向签发该证书的 CA 文件。
+
+```sh
+"$SR_BUILD/server/streamrelay" --role edge --origin "${ORIGIN_IP}:8443" \
+  --origin-tls --origin-ca "$CA_PEM" --origin-server-name origin.test --http-port 8081
+```
+
+双机复测使用独立的临时代理和测试票据。运行方式、计时口径与结果见 [P0 跨主机验证记录](docs/p0-secure-relay-ticket-lifecycle-verification.md#跨主机-tls-补测)。
+
 ### 当前部署与验证边界
 
-- RTMP 与 HTTP 媒体端口默认监听 `127.0.0.1`，可通过 `--listen` 绑定本机非回环 IPv4 或 `0.0.0.0`（已在 WSL 非回环网卡地址 `172.20.x.x` 完成自动化推流、拉流与回源验证）。控制接口始终仅监听 `127.0.0.1`。跨物理机部署、公网链路与多网卡复杂路由尚未实测。
-- 媒体鉴权支持单 Origin 以及“鉴权 Origin → 一个或多个 Edge”的回源（通过 `purpose=relay` 票据与 `X-Relay-Token` 头）。已在单机回环与非回环网卡地址（`172.20.x.x`）完成多进程端到端验证（含本地观众鉴权与回源票据解耦、按票据撤销与恢复）；回源链路本身为明文 HTTP，跨公网 TLS 加密回源、RTMP 协议回源、自动票据续期尚未实现。
+- RTMP 与 HTTP 媒体端口默认监听 `127.0.0.1`，可通过 `--listen` 绑定本机非回环 IPv4 或 `0.0.0.0`。控制接口始终仅监听 `127.0.0.1`。WSL 非回环网卡已验证推流、拉流与回源。
+- 已在两台 Linux 主机的直连内网验证 Edge 经 TLS 代理向鉴权 Origin 回源，覆盖同流 HTTP-FLV 与 HLS、主动断链、自动重连和空闲释放。公网链路、复杂路由和生产代理配置未验证。服务端仍未提供原生 TLS 监听、RTMP 回源或自动续票。
 - 鉴权回归结果、逐场景覆盖、历史 LiveMesh 联调证据与验收范围见[媒体鉴权补充验证记录](docs/media-access-control-verification.md)。该变更已于 2026-12-25 验收；验收记录不包含部署或推送授权。
 - M3.2 的千级指标来自无鉴权 HTTP-FLV、回环网络和 15–20 秒稳态窗口；TTFF 测量的是收到首个视频 IDR，不是播放器送显。详见[测量口径](docs/m3.2-tuning-report.md#3-负载模型与复现命令)。
 

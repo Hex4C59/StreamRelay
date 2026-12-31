@@ -91,6 +91,7 @@ SessionContext make_memory_context(MemorySink& sink, std::atomic<bool>& closed_f
 // allowing GrantStore::authorize/revoke and StreamHub on_end tasks to be observed in-process.
 struct CapturedSession {
     std::shared_ptr<std::string> wire = std::make_shared<std::string>();
+    std::shared_ptr<std::atomic<int>> task_count = std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<std::atomic<int>> close_flush = std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<std::atomic<int>> close_now_count = std::make_shared<std::atomic<int>>(0);
     MemorySink immediate_sink;
@@ -100,6 +101,7 @@ struct CapturedSession {
         SessionContext c;
         c.connection_id = id;
         auto w = wire;
+        auto tc = task_count;
         auto cf = close_flush;
         auto cn = close_now_count;
         c.post = [w, cf](std::string data, bool close_after) {
@@ -107,7 +109,8 @@ struct CapturedSession {
             if (close_after) cf->fetch_add(1);
             return true;
         };
-        c.post_task = [w, cf, cn](AsyncTaskFn fn) {
+        c.post_task = [w, tc, cf, cn](AsyncTaskFn fn) {
+            tc->fetch_add(1);
             struct Writer final : ConnectionWriter {
                 std::shared_ptr<std::string> w;
                 std::shared_ptr<std::atomic<int>> cf;
@@ -600,6 +603,48 @@ TEST(FlvHttpSession, AC05AC09HotStreamPlaybackAndCleanEndTerminator) {
     const std::string final_data = sink.snapshot();
     EXPECT_GE(final_data.size(), 5u);
     EXPECT_EQ(final_data.substr(final_data.size() - 5), "0\r\n\r\n");
+}
+
+TEST(FlvHttpSession, ACVLC05HotSnapshotUsesSingleWorkerTask) {
+    auto hub = std::make_shared<StreamHub>();
+    const std::string key = "__defaultVhost__/live/batch";
+    ASSERT_TRUE(hub->on_publish_start(key, 1));
+    const auto vcfg = make_avc_seq_header();
+    const auto acfg = make_aac_seq_header();
+    const auto idr = make_avc_idr(12);
+    const auto prior_p = make_avc_idr(18);
+    const auto current_idr = make_avc_idr(20);
+    ASSERT_EQ(hub->on_video_tag(key, 1, 0, vcfg.data(), vcfg.size()), DemuxStatus::kOk);
+    ASSERT_EQ(hub->on_audio_tag(key, 1, 0, acfg.data(), acfg.size()), DemuxStatus::kOk);
+    ASSERT_EQ(hub->on_video_tag(key, 1, 40, idr.data(), idr.size()), DemuxStatus::kOk);
+    ASSERT_EQ(hub->on_video_tag(key, 1, 60, prior_p.data(), prior_p.size()), DemuxStatus::kOk);
+    ASSERT_EQ(hub->on_video_tag(key, 1, 80, current_idr.data(), current_idr.size()),
+              DemuxStatus::kOk);
+
+    for (const auto& user_agent : {std::string("VLC/3.0.24"),
+                                   std::string("test-client"), std::string("")}) {
+        CapturedSession captured;
+        HttpFlvSession session(hub);
+        session.on_open(captured.ctx());
+        const std::string request =
+            "GET /live/batch.flv HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
+            (user_agent.empty() ? "" : "User-Agent: " + user_agent + "\r\n") + "\r\n";
+        ASSERT_EQ(session.on_data(request, captured.immediate_sink), SessionAction::kContinue);
+
+        EXPECT_EQ(captured.task_count->load(), 1);
+        const std::string wire = *captured.wire;
+        EXPECT_NE(wire.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+        EXPECT_NE(wire.find("FLV\x01\x05"), std::string::npos);
+        EXPECT_EQ(wire.find(std::string(reinterpret_cast<const char*>(idr.data()), idr.size())),
+                  std::string::npos);
+        EXPECT_EQ(wire.find(std::string(reinterpret_cast<const char*>(prior_p.data()),
+                                        prior_p.size())),
+                  std::string::npos);
+        EXPECT_NE(wire.find(std::string(reinterpret_cast<const char*>(current_idr.data()),
+                                        current_idr.size())),
+                  std::string::npos);
+        session.on_close();
+    }
 }
 
 TEST(FlvHttpSession, AC06ColdStreamNonBlockingWaitWakeupAndTimeout504) {

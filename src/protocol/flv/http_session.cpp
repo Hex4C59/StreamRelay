@@ -532,12 +532,55 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
         auto post_task = ctx_.post_task;
         auto policy = std::make_shared<media::SlowReaderPolicy>(slow_reader_config_);
 
-        auto on_ready = [alive, streaming, post_task](std::uint64_t) {
+        auto on_ready = [alive, streaming](std::uint64_t) {
             if (!alive->load(std::memory_order_acquire)) {
                 return;
             }
             streaming->store(true, std::memory_order_release);
-            (void)post_task([alive](ConnectionWriter& writer) {
+        };
+
+        const auto push_packet = [alive](ConnectionWriter& writer,
+                                    const std::shared_ptr<media::SlowReaderPolicy>& policy,
+                                    const media::MediaPacket& pkt) {
+            const auto decision = policy->on_packet(pkt, writer.queued_bytes());
+            if (decision.disconnect) {
+                alive->store(false, std::memory_order_release);
+                writer.close_now(
+                    media::slow_reader_disconnect_reason_name(decision.disconnect_reason));
+                return;
+            }
+            if (decision.drop_pending_units) {
+                (void)writer.drop_pending_droppable();
+            }
+            if (decision.resend_video_config && policy->latest_video_config().has_value()) {
+                SendUnit cfg_unit;
+                if (encode_flv_tag_unit(*policy->latest_video_config(), cfg_unit,
+                                        /*droppable=*/false, decision.config_dts_ms)) {
+                    writer.push_unit(std::move(cfg_unit));
+                }
+            }
+            if (decision.resend_audio_config && policy->latest_audio_config().has_value()) {
+                SendUnit cfg_unit;
+                if (encode_flv_tag_unit(*policy->latest_audio_config(), cfg_unit,
+                                        /*droppable=*/false, decision.config_dts_ms)) {
+                    writer.push_unit(std::move(cfg_unit));
+                }
+            }
+            if (decision.send_packet) {
+                const bool droppable = (pkt.kind == media::PacketKind::kMediaFrame);
+                SendUnit unit;
+                if (encode_flv_tag_unit(pkt, unit, droppable, decision.output_dts_ms)) {
+                    writer.push_unit(std::move(unit));
+                }
+            }
+        };
+
+        auto on_snapshot = [alive, post_task, policy, push_packet](
+                               const media::GopSnapshot& snapshot) {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            (void)post_task([alive, policy, snapshot, push_packet](ConnectionWriter& writer) {
                 if (!alive->load(std::memory_order_acquire)) {
                     return;
                 }
@@ -546,48 +589,30 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
                 encode_flv_header(flv_hdr);
                 encode_http_chunk(flv_hdr, head);
                 writer.push_unit(encode_raw_bytes_unit(std::move(head), /*droppable=*/false));
+                if (snapshot.metadata) {
+                    push_packet(writer, policy, *snapshot.metadata);
+                }
+                if (snapshot.video_config) {
+                    push_packet(writer, policy, *snapshot.video_config);
+                }
+                if (snapshot.audio_config) {
+                    push_packet(writer, policy, *snapshot.audio_config);
+                }
+                for (const auto& pkt : snapshot.packets) {
+                    push_packet(writer, policy, pkt);
+                }
             });
         };
 
-        auto on_packet = [alive, post_task, policy](const media::MediaPacket& pkt) {
+        auto on_packet = [alive, post_task, policy, push_packet](const media::MediaPacket& pkt) {
             if (!alive->load(std::memory_order_acquire)) {
                 return;
             }
-            (void)post_task([alive, policy, pkt](ConnectionWriter& writer) {
+            (void)post_task([alive, policy, pkt, push_packet](ConnectionWriter& writer) {
                 if (!alive->load(std::memory_order_acquire)) {
                     return;
                 }
-                const auto decision = policy->on_packet(pkt, writer.queued_bytes());
-                if (decision.disconnect) {
-                    alive->store(false, std::memory_order_release);
-                    writer.close_now(
-                        media::slow_reader_disconnect_reason_name(decision.disconnect_reason));
-                    return;
-                }
-                if (decision.drop_pending_units) {
-                    (void)writer.drop_pending_droppable();
-                }
-                if (decision.resend_video_config && policy->latest_video_config().has_value()) {
-                    SendUnit cfg_unit;
-                    if (encode_flv_tag_unit(*policy->latest_video_config(), cfg_unit,
-                                            /*droppable=*/false, decision.config_dts_ms)) {
-                        writer.push_unit(std::move(cfg_unit));
-                    }
-                }
-                if (decision.resend_audio_config && policy->latest_audio_config().has_value()) {
-                    SendUnit cfg_unit;
-                    if (encode_flv_tag_unit(*policy->latest_audio_config(), cfg_unit,
-                                            /*droppable=*/false, decision.config_dts_ms)) {
-                        writer.push_unit(std::move(cfg_unit));
-                    }
-                }
-                if (decision.send_packet) {
-                    const bool droppable = (pkt.kind == media::PacketKind::kMediaFrame);
-                    SendUnit unit;
-                    if (encode_flv_tag_unit(pkt, unit, droppable, decision.output_dts_ms)) {
-                        writer.push_unit(std::move(unit));
-                    }
-                }
+                push_packet(writer, policy, pkt);
             });
         };
 
@@ -630,7 +655,8 @@ SessionAction HttpFlvSession::on_data(std::string_view data, ConnectionSink& sin
 
         const auto res = hub_->subscribe_async(stream_key_, std::move(on_ready),
                                                std::move(on_packet), std::move(on_end),
-                                               std::move(on_timeout), wait_timeout_);
+                                               std::move(on_timeout), wait_timeout_,
+                                               std::move(on_snapshot));
         if (res.status == media::AsyncSubscribeStatus::kNotFound ||
             res.status == media::AsyncSubscribeStatus::kStreamEnded) {
             release_relay_if_needed();

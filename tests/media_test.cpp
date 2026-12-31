@@ -356,6 +356,45 @@ TEST(MediaStreamHub, AC07MidStreamSnapshotToLiveSeamlessHandoff) {
     EXPECT_EQ(received[7].sequence, snap_last + 2);
 }
 
+TEST(MediaStreamHub, ACVLC06SnapshotDtsBoundariesAndSingleHandoff) {
+    const std::vector<std::int64_t> deltas = {0, 299, 300, 301};
+    for (const auto delta : deltas) {
+        StreamHub hub;
+        const std::string key = "__defaultVhost__/live/delta-" + std::to_string(delta);
+        ASSERT_TRUE(hub.on_publish_start(key, 1));
+
+        const auto vcfg = make_avc_seq_header({0x67, 0x64, 0x00, 0x1F}, {0x68, 0xEB, 0xE3});
+        const auto acfg = make_aac_seq_header_48k_stereo();
+        const auto idr = make_avc_nalu_tag(true, 0, {{0x65, 0x88, 0x01}});
+        const auto pframe = make_avc_nalu_tag(false, 0, {{0x41, 0x9A, 0x02}});
+        ASSERT_EQ(hub.on_video_tag(key, 1, 1000, vcfg.data(), vcfg.size()), DemuxStatus::kOk);
+        ASSERT_EQ(hub.on_audio_tag(key, 1, 1000, acfg.data(), acfg.size()), DemuxStatus::kOk);
+        ASSERT_EQ(hub.on_video_tag(key, 1, 1000, idr.data(), idr.size()), DemuxStatus::kOk);
+        ASSERT_EQ(hub.on_video_tag(key, 1, 1000 + static_cast<std::uint32_t>(delta),
+                                   pframe.data(), pframe.size()),
+                  DemuxStatus::kOk);
+
+        GopSnapshot snapshot;
+        std::vector<MediaPacket> live;
+        const auto result = hub.subscribe_async(
+            key, [](std::uint64_t) {},
+            [&](const MediaPacket& packet) { live.push_back(packet); }, {},
+            []() {}, std::chrono::milliseconds(1000),
+            [&](const GopSnapshot& value) { snapshot = value; });
+        ASSERT_EQ(result.status, AsyncSubscribeStatus::kSubscribed);
+        ASSERT_EQ(snapshot.packets.size(), 2u);
+        EXPECT_EQ(snapshot.packets.back().dts_ms, 1000 + delta);
+        EXPECT_TRUE(live.empty());
+
+        ASSERT_EQ(hub.on_video_tag(key, 1, 1000 + static_cast<std::uint32_t>(delta) + 33,
+                                   pframe.data(), pframe.size()),
+                  DemuxStatus::kOk);
+        ASSERT_EQ(live.size(), 1u);
+        EXPECT_EQ(live.front().sequence, snapshot.last_sequence + 1);
+        hub.unsubscribe(key, result.subscriber_id);
+    }
+}
+
 TEST(MediaStreamHub, AC08ColdStreamTimedWaitWakeupAndTimeout) {
     StreamHub hub;
     const std::string key = "__defaultVhost__/live/cold";

@@ -2,6 +2,8 @@
 
 #include "cluster/edge_relay.hpp"
 
+#include <openssl/ssl.h>
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -19,13 +21,20 @@ struct OriginEndpoint {
     std::uint16_t port = 0;
 };
 
+struct OriginTlsConfig {
+    bool enabled = false;
+    std::string ca_file;
+    std::string server_name;
+};
+
 // Parses "<host>:<port>" (port 1..65535). Rejects empty host, control chars, or invalid port.
 bool parse_origin_endpoint(std::string_view spec, OriginEndpoint& out);
 
 class TcpHttpFlvUpstream final : public UpstreamTransport,
                                  public std::enable_shared_from_this<TcpHttpFlvUpstream> {
 public:
-    explicit TcpHttpFlvUpstream(OriginEndpoint origin, std::string relay_token = {});
+    explicit TcpHttpFlvUpstream(OriginEndpoint origin, std::string relay_token = {},
+                                OriginTlsConfig tls = {});
     ~TcpHttpFlvUpstream() override;
 
     std::shared_ptr<UpstreamHandle> start_pull(const std::string& stream_key,
@@ -47,6 +56,8 @@ private:
 
     OriginEndpoint origin_;
     std::string relay_token_;
+    OriginTlsConfig tls_config_;
+    SSL_CTX* tls_ctx_ = nullptr;
     int epoll_fd_ = -1;
     int wake_fd_ = -1;
     std::atomic<bool> stop_{false};

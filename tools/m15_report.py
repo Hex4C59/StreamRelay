@@ -13,10 +13,22 @@ def percentile(values, percent):
     return ordered[rank - 1]
 
 
-def number(value):
+def classify_join_window(video_delta_ms):
+    if (not isinstance(video_delta_ms, (int, float)) or
+            isinstance(video_delta_ms, bool) or
+            not math.isfinite(video_delta_ms) or video_delta_ms < 0):
+        raise ValueError("video DTS delta must be a finite non-negative number")
+    if video_delta_ms < 300:
+        return "near-idr"
+    if 800 <= video_delta_ms < 1200:
+        return "mid-gop"
+    return "out-of-window"
+
+
+def number(value, precision=3):
     if value is None:
         return "—"
-    return "+inf" if math.isinf(value) else f"{value:.2f}"
+    return "+inf" if math.isinf(value) else f"{value:.{precision}f}"
 
 
 def distribution(values):
@@ -40,7 +52,47 @@ def table(title, headers, rows):
     print()
 
 
-def report(records):
+def validate_p1_records(records, expected_runs=30):
+    groups = defaultdict(list)
+    required = {"player", "mode", "config", "run", "ok", "first_frame_ms", "extra"}
+    for record in records:
+        missing = required.difference(record)
+        if missing:
+            raise ValueError(f"missing fields: {', '.join(sorted(missing))}")
+        extra = record["extra"]
+        if not isinstance(extra, dict):
+            raise ValueError("extra must be an object")
+        label = extra.get("label", "")
+        key = (record["player"], record["mode"], record["config"], label)
+        groups[key].append(record)
+
+    if not groups:
+        raise ValueError("no observations")
+    for key, rows in groups.items():
+        if key[1] != "first-frame":
+            raise ValueError(f"P1 main measurement must use first-frame mode: {key}")
+        run_ids = [row["run"] for row in rows]
+        if any(not isinstance(run, int) or isinstance(run, bool) for run in run_ids):
+            raise ValueError(f"run must be an integer: {key}")
+        if len(rows) != expected_runs:
+            raise ValueError(f"{key} has {len(rows)} attempts, expected {expected_runs}")
+        if len(set(run_ids)) != len(run_ids):
+            raise ValueError(f"{key} contains duplicate run numbers")
+        if set(run_ids) != set(range(1, expected_runs + 1)):
+            raise ValueError(f"{key} must contain run numbers 1..{expected_runs}")
+        for row in rows:
+            value = row["first_frame_ms"]
+            if value is not None and (not isinstance(value, (int, float)) or
+                                      not math.isfinite(value) or value < 0):
+                raise ValueError(f"{key} run {row['run']} has invalid first_frame_ms")
+            if row["ok"] and value is None:
+                raise ValueError(f"{key} run {row['run']} is OK without first_frame_ms")
+
+
+def report(records, p1=False):
+    records = list(records)
+    if p1:
+        validate_p1_records(records)
     groups = defaultdict(list)
     for r in records:
         key = (r["player"], r["mode"], r["config"], r["extra"].get("label", ""))
@@ -121,6 +173,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="*")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--p1", action="store_true",
+                        help="require complete 30-attempt first-frame groups")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -128,6 +182,6 @@ if __name__ == "__main__":
         parser.error("provide at least one JSONL file")
     else:
         try:
-            report(read_records(args.files))
+            report(read_records(args.files), p1=args.p1)
         except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
             parser.error(f"invalid input — {exc}")

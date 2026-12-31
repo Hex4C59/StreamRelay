@@ -34,6 +34,8 @@ StreamRelay 独立构建和验收，无需安装 LiveMesh、启动 Go 后台或�
 
 **补充变更（2026-12-26 已验收并归档）**　`harden-rtc-session-reliability` 对应 LiveMesh C4.0 的 StreamRelay 侧：按地址索引端点、重复 `HELLO` 幂等、同流键发布接管、`PING`/`PONG`/`TIMEOUT` 保活与空闲 `detach`、登记与撤权并发窗口、空流状态清理与 `--rtc-idle-timeout-ms`；Linux 四套预设 CTest 各 105/105 通过，并与 LiveMesh 适配器变更完成真实进程联调。现行规格见 [rtp-sfu-forwarding](openspec/specs/rtp-sfu-forwarding/spec.md)，验收记录见[归档变更](openspec/changes/archive/2026-12-26-harden-rtc-session-reliability/tasks.md)。
 
+**P0 安全回源与票据生命周期（2026-12-30 已验收并归档）**　归档变更 [`add-secure-relay-ticket-lifecycle`](openspec/changes/archive/2026-12-30-add-secure-relay-ticket-lifecycle/) 已实现 Edge TLS 回源、证书服务名校验、显式 TLS 禁止明文降级、可选票据状态文件、SHA-256 摘要、原子提交、控制面续期和并发撤销恢复。归档后补测修复了 TLS 回源套接字泄漏，Linux 四套预设各通过 120/120。同日单独验收了任务 5.4，两台内网 Linux 主机交换 Origin 和 Edge 角色，均通过 TLS 代理回源、鉴权、断链恢复和空闲释放验证。结果及未测边界见 [P0 验证记录](docs/p0-secure-relay-ticket-lifecycle-verification.md#跨主机-tls-补测)。公网、客户端证书、证书热更新和分布式票据存储仍在本轮验证范围外。
+
 ## M1 · OBS 推流到 HTTP-FLV 播放
 
 建议按下列五步推进。每步先写可重复的失败用例，再实现并复跑。协议层使用独立的已知字节样本，手写解析和封装。OBS、VLC 和 flv.js 仅用于互操作验证。

@@ -4,11 +4,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <stdexcept>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -28,6 +32,32 @@ using streamrelay::access::ControlConfig;
 using streamrelay::access::ControlServer;
 using streamrelay::access::GrantStore;
 using streamrelay::access::Purpose;
+
+class TemporaryGrantState {
+public:
+    TemporaryGrantState() {
+        path_ = std::filesystem::temp_directory_path() /
+                ("streamrelay-grants-" + std::to_string(::getpid()) + ".state");
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+    }
+    ~TemporaryGrantState() {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+        std::filesystem::remove(path_.string() + ".tmp", error);
+    }
+    const std::filesystem::path& path() const { return path_; }
+    void create_empty() const {
+        std::ofstream output(path_);
+        output << "STREAMRELAY_GRANTS_V1\nCOUNT 0\nCHECKSUM "
+                "f1c5ef260f07188b000ee943320bccb22c8af47c91f45fba6793ebc46b0e94e0\n";
+        output.close();
+        ASSERT_EQ(chmod(path_.c_str(), 0600), 0);
+    }
+
+private:
+    std::filesystem::path path_;
+};
 
 std::int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -449,6 +479,31 @@ TEST_F(AccessEndpointTest, AC07WrongMethodOnKnownEndpoint) {
     EXPECT_EQ(grants->size(), 0U);
 }
 
+TEST_F(AccessEndpointTest, ACTicketRenewEndpointValidatesAndDoesNotEchoToken) {
+    const auto initial = http_request(port, post_form("/control/v1/grants", grant_body(), secret));
+    ASSERT_EQ(initial.find("HTTP/1.1 200 OK"), 0U);
+    const auto renewed = http_request(
+        port, post_form("/control/v1/grants/renew",
+                        "token=boundary-ticket&expires_at_ms=" + std::to_string(now_ms() + 120000),
+                        secret));
+    EXPECT_EQ(renewed.find("HTTP/1.1 200 OK"), 0U);
+    EXPECT_NE(renewed.find("\"ok\":true"), std::string::npos);
+    EXPECT_EQ(renewed.find("boundary-ticket"), std::string::npos);
+
+    const auto invalid = http_request(
+        port, post_form("/control/v1/grants/renew",
+                        "token=missing&expires_at_ms=" + std::to_string(now_ms() + 120000),
+                        secret));
+    EXPECT_EQ(invalid.find("HTTP/1.1 403 Forbidden"), 0U);
+
+    ASSERT_EQ(grants->revoke("boundary-ticket"), 0U);
+    const auto revoked = http_request(
+        port, post_form("/control/v1/grants/renew",
+                        "token=boundary-ticket&expires_at_ms=" + std::to_string(now_ms() + 180000),
+                        secret));
+    EXPECT_EQ(revoked.find("HTTP/1.1 403 Forbidden"), 0U);
+}
+
 TEST(AccessControlTest, AC07ConcurrentRegisterRevokeAndExpire) {
     GrantStore store;
     constexpr auto key = "__defaultVhost__/live/demo";
@@ -565,6 +620,126 @@ TEST(AccessControlTest, AC04FullWorkerQueueStillClosesRevokedConnection) {
     EXPECT_EQ(recv(peer.get(), &byte, 1, 0), 0);
     EXPECT_FALSE(store.verify("ticket", key, Purpose::kWatch));
     EXPECT_EQ(store.revoke("ticket"), 0U);
+}
+
+TEST(AccessControlTest, ACTicketPersistenceRestoresAllPurposesWithoutRawTokens) {
+    TemporaryGrantState state;
+    state.create_empty();
+    const std::string key = "__defaultVhost__/live/persistent";
+    const auto expiry = now_ms() + 60000;
+    const std::vector<std::pair<std::string, Purpose>> tickets = {
+        {"publish-secret", Purpose::kPublish}, {"watch-secret", Purpose::kWatch},
+        {"relay-secret", Purpose::kRelay}, {"rtc-publish-secret", Purpose::kRtcPublish},
+        {"rtc-listen-secret", Purpose::kRtcListen}};
+
+    {
+        GrantStore store(state.path().string());
+        for (const auto& [token, purpose] : tickets) {
+            ASSERT_TRUE(store.register_grant(token, key, purpose, expiry, "session-a"));
+        }
+        EXPECT_EQ(store.size(), tickets.size());
+    }
+
+    std::ifstream input(state.path());
+    const std::string persisted((std::istreambuf_iterator<char>(input)),
+                                std::istreambuf_iterator<char>());
+    ASSERT_TRUE(input.good() || input.eof());
+    EXPECT_EQ(persisted.find("publish-secret"), std::string::npos);
+    EXPECT_EQ(persisted.find("watch-secret"), std::string::npos);
+    EXPECT_NE(persisted.find("STREAMRELAY_GRANTS_V1"), std::string::npos);
+    struct stat state_stat {};
+    ASSERT_EQ(stat(state.path().c_str(), &state_stat), 0);
+    EXPECT_EQ(state_stat.st_mode & 0777, 0600);
+
+    GrantStore restored(state.path().string());
+    for (const auto& [token, purpose] : tickets) {
+        EXPECT_TRUE(restored.verify(token, key, purpose));
+    }
+}
+
+TEST(AccessControlTest, ACTicketCorruptStateFailsFast) {
+    TemporaryGrantState state;
+    const std::vector<std::string> corrupt = {
+        "STREAMRELAY_GRANTS_V1\nCOUNT 1\ntruncated\nCHECKSUM 0000000000000000000000000000000000000000000000000000000000000000\n",
+        "STREAMRELAY_GRANTS_V1\nCOUNT 1\nzzzz\t00\t\t9\t1\t0\nCHECKSUM 0000000000000000000000000000000000000000000000000000000000000000\n",
+        "STREAMRELAY_GRANTS_V1\nCOUNT 1\n0000000000000000000000000000000000000000000000000000000000000000\t00\t\t0\tbad\t0\nCHECKSUM 0000000000000000000000000000000000000000000000000000000000000000\n",
+    };
+    for (const auto& content : corrupt) {
+        std::ofstream output(state.path());
+        output << content;
+        output.close();
+        ASSERT_EQ(chmod(state.path().c_str(), 0600), 0);
+        EXPECT_THROW((GrantStore(state.path().string())), std::runtime_error);
+    }
+}
+
+TEST(AccessControlTest, ACTicketMemoryModeDoesNotCreateStateFile) {
+    TemporaryGrantState state;
+    GrantStore store;
+    ASSERT_TRUE(store.register_grant("memory-secret", "__defaultVhost__/live/memory",
+                                     Purpose::kWatch, now_ms() + 60000));
+    EXPECT_FALSE(std::filesystem::exists(state.path()));
+}
+
+TEST(AccessControlTest, ACTicketRenewalPreservesIdentityAndRejectsInvalidStates) {
+    TemporaryGrantState state;
+    state.create_empty();
+    const std::string key = "__defaultVhost__/live/renew";
+    GrantStore store(state.path().string());
+    ASSERT_TRUE(store.register_grant("renew-secret", key, Purpose::kRelay,
+                                     now_ms() + 1000, "group-a"));
+    EXPECT_TRUE(store.renew_grant("renew-secret", now_ms() + 60000));
+    EXPECT_TRUE(store.verify("renew-secret", key, Purpose::kRelay));
+    EXPECT_FALSE(store.verify("renew-secret", key, Purpose::kWatch));
+    EXPECT_FALSE(store.renew_grant("missing", now_ms() + 60000));
+    EXPECT_TRUE(store.revoke("renew-secret") == 0);
+    EXPECT_FALSE(store.renew_grant("renew-secret", now_ms() + 120000));
+}
+
+TEST(AccessControlTest, ACTicketConcurrentRevokeRenewAndSweepClosesOnce) {
+    GrantStore store;
+    const std::string key = "__defaultVhost__/live/concurrent";
+    ASSERT_TRUE(store.register_grant("concurrent-secret", key, Purpose::kWatch,
+                                     now_ms() + 60000, "group-concurrent"));
+    std::atomic<int> closes{0};
+    const streamrelay::SessionContext ctx{
+        501, {}, [&closes](streamrelay::AsyncTaskFn task) {
+            struct Writer final : streamrelay::ConnectionWriter {
+                std::atomic<int>& closes;
+                explicit Writer(std::atomic<int>& value) : closes(value) {}
+                std::size_t queued_bytes() const override { return 0; }
+                void push_unit(streamrelay::SendUnit) override {}
+                streamrelay::DropResult drop_pending_droppable() override { return {}; }
+                void close_after_flush() override {}
+                void close_now(std::string_view) override { ++closes; }
+            } writer(closes);
+            task(writer);
+            return true;
+        }, {}};
+    ASSERT_TRUE(store.authorize("concurrent-secret", key, Purpose::kWatch, ctx));
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    std::thread renewer([&] {
+        ready.wait();
+        for (int i = 0; i < 100; ++i) {
+            (void)store.renew_grant("concurrent-secret", now_ms() + 60000 + i);
+        }
+    });
+    std::thread sweeper([&] {
+        ready.wait();
+        for (int i = 0; i < 100; ++i) (void)store.sweep_expired();
+    });
+    std::thread revoker([&] {
+        ready.wait();
+        (void)store.revoke("concurrent-secret");
+    });
+    start.set_value();
+    renewer.join();
+    sweeper.join();
+    revoker.join();
+    EXPECT_EQ(closes.load(), 1);
+    EXPECT_FALSE(store.renew_grant("concurrent-secret", now_ms() + 120000));
+    EXPECT_FALSE(store.verify("concurrent-secret", key, Purpose::kWatch));
 }
 
 }  // namespace

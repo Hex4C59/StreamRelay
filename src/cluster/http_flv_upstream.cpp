@@ -1,6 +1,10 @@
 #include "cluster/http_flv_upstream.hpp"
 
+#include "net/fd.hpp"
 #include "protocol/flv/demuxer.hpp"
+
+#include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -121,18 +125,22 @@ bool parse_origin_endpoint(std::string_view spec, OriginEndpoint& out) {
 struct TcpHttpFlvUpstream::PullSession {
     std::uint64_t id = 0;
     std::uint64_t generation = 0;
-    int fd = -1;
+    // SSL_set_fd borrows the socket (BIO_NOCLOSE). Destroy TLS before the fd.
+    Fd fd;
     bool connecting = true;
     bool notified_connected = false;
+    bool tls_handshake_complete = false;
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl{nullptr, SSL_free};
     std::string request;
     std::size_t request_sent = 0;
     flv::HttpFlvClientDemuxer demuxer;
     UpstreamCallbacks callbacks;
 
-    ~PullSession() {
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
+    void finish(bool notify, bool graceful_eof, int http_status) {
+        ssl.reset();
+        fd = Fd{};
+        if (notify && callbacks.on_closed) {
+            callbacks.on_closed(generation, graceful_eof, http_status);
         }
     }
 };
@@ -166,8 +174,28 @@ private:
     std::atomic<bool> cancelled_{false};
 };
 
-TcpHttpFlvUpstream::TcpHttpFlvUpstream(OriginEndpoint origin, std::string relay_token)
-    : origin_(std::move(origin)), relay_token_(std::move(relay_token)) {
+TcpHttpFlvUpstream::TcpHttpFlvUpstream(OriginEndpoint origin, std::string relay_token,
+                                       OriginTlsConfig tls)
+    : origin_(std::move(origin)), relay_token_(std::move(relay_token)),
+      tls_config_(std::move(tls)) {
+    if (tls_config_.enabled) {
+        if (tls_config_.ca_file.empty()) {
+            throw std::runtime_error("missing --origin-ca");
+        }
+        if (tls_config_.server_name.empty()) {
+            tls_config_.server_name = origin_.host;
+        }
+        tls_ctx_ = SSL_CTX_new(TLS_client_method());
+        if (tls_ctx_ == nullptr) {
+            throw std::runtime_error("TLS context initialization failed");
+        }
+        SSL_CTX_set_verify(tls_ctx_, SSL_VERIFY_PEER, nullptr);
+        if (SSL_CTX_load_verify_locations(tls_ctx_, tls_config_.ca_file.c_str(), nullptr) != 1) {
+            SSL_CTX_free(tls_ctx_);
+            tls_ctx_ = nullptr;
+            throw std::runtime_error("cannot read --origin-ca");
+        }
+    }
     epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ < 0) {
         throw std::runtime_error("upstream epoll_create1 failed");
@@ -266,6 +294,10 @@ void TcpHttpFlvUpstream::shutdown() {
         ::close(epoll_fd_);
         epoll_fd_ = -1;
     }
+    if (tls_ctx_ != nullptr) {
+        SSL_CTX_free(tls_ctx_);
+        tls_ctx_ = nullptr;
+    }
 }
 
 void TcpHttpFlvUpstream::close_session(std::uint64_t session_id, bool notify, bool graceful_eof,
@@ -276,14 +308,8 @@ void TcpHttpFlvUpstream::close_session(std::uint64_t session_id, bool notify, bo
     }
     auto session = std::move(it->second);
     sessions_.erase(it);
-    if (session->fd >= 0) {
-        (void)epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, session->fd, nullptr);
-        ::close(session->fd);
-        session->fd = -1;
-    }
-    if (notify && session->callbacks.on_closed) {
-        session->callbacks.on_closed(session->generation, graceful_eof, http_status);
-    }
+    (void)epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, session->fd.get(), nullptr);
+    session->finish(notify, graceful_eof, http_status);
 }
 
 void TcpHttpFlvUpstream::handle_start(Command& cmd) {
@@ -304,7 +330,9 @@ void TcpHttpFlvUpstream::handle_start(Command& cmd) {
         return;
     }
 
-    const int fd = ::socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    auto session = std::make_unique<PullSession>();
+    session->fd = Fd(::socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    const int fd = session->fd.get();
     if (fd < 0) {
         if (cmd.callbacks.on_closed) {
             cmd.callbacks.on_closed(cmd.generation, false, 0);
@@ -314,19 +342,51 @@ void TcpHttpFlvUpstream::handle_start(Command& cmd) {
 
     const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), addr_len);
     if (rc < 0 && errno != EINPROGRESS) {
-        ::close(fd);
         if (cmd.callbacks.on_closed) {
             cmd.callbacks.on_closed(cmd.generation, false, 0);
         }
         return;
     }
 
-    auto session = std::make_unique<PullSession>();
     session->id = cmd.session_id;
     session->generation = cmd.generation;
-    session->fd = fd;
     session->connecting = (rc < 0);
     session->callbacks = std::move(cmd.callbacks);
+    auto fail_session = [&]() {
+        session->finish(/*notify=*/true, /*graceful_eof=*/false, 0);
+    };
+    if (tls_ctx_ != nullptr) {
+        session->ssl.reset(SSL_new(tls_ctx_));
+        SSL* ssl = session->ssl.get();
+        if (ssl == nullptr || SSL_set_fd(ssl, fd) != 1) {
+            fail_session();
+            return;
+        }
+        const std::string& server_name = tls_config_.server_name;
+        in_addr server_v4{};
+        in6_addr server_v6{};
+        X509_VERIFY_PARAM* verify = SSL_get0_param(ssl);
+        if (inet_pton(AF_INET, server_name.c_str(), &server_v4) == 1) {
+            if (X509_VERIFY_PARAM_set1_ip(
+                    verify, reinterpret_cast<const unsigned char*>(&server_v4), sizeof(server_v4)) != 1) {
+                fail_session();
+                return;
+            }
+        } else if (inet_pton(AF_INET6, server_name.c_str(), &server_v6) == 1) {
+            if (X509_VERIFY_PARAM_set1_ip(
+                    verify, reinterpret_cast<const unsigned char*>(&server_v6), sizeof(server_v6)) != 1) {
+                fail_session();
+                return;
+            }
+        } else {
+            if (SSL_set_tlsext_host_name(ssl, server_name.c_str()) != 1 ||
+                SSL_set1_host(ssl, server_name.c_str()) != 1) {
+                fail_session();
+                return;
+            }
+        }
+        SSL_set_connect_state(ssl);
+    }
     // Host header must normalize back to the exact stream_key on Origin:
     // - default vhost uses 127.0.0.1 (not a DNS origin host which would become a domain vhost);
     // - explicit domain vhost in stream_key is echoed as Host so Origin derives the same vhost.
@@ -352,11 +412,7 @@ void TcpHttpFlvUpstream::handle_start(Command& cmd) {
     ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
     ev.data.u64 = session->id;
     if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        ::close(fd);
-        session->fd = -1;
-        if (session->callbacks.on_closed) {
-            session->callbacks.on_closed(session->generation, false, 0);
-        }
+        fail_session();
         return;
     }
     sessions_.emplace(session->id, std::move(session));
@@ -395,6 +451,8 @@ void TcpHttpFlvUpstream::run_loop() {
                 continue;
             }
             PullSession* session = it->second.get();
+            const int fd = session->fd.get();
+            SSL* ssl = session->ssl.get();
 
             if ((ev & (EPOLLERR | EPOLLHUP)) != 0 && (ev & EPOLLIN) == 0) {
                 close_session(sid, /*notify=*/true, /*graceful_eof=*/false,
@@ -402,22 +460,74 @@ void TcpHttpFlvUpstream::run_loop() {
                 continue;
             }
 
-            if ((ev & EPOLLOUT) != 0) {
-                if (session->connecting) {
-                    int so_err = 0;
-                    socklen_t len = sizeof(so_err);
-                    if (getsockopt(session->fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 ||
-                        so_err != 0) {
-                        close_session(sid, /*notify=*/true, /*graceful_eof=*/false, 0);
+            if ((ev & (EPOLLIN | EPOLLOUT)) != 0 && session->connecting) {
+                int so_err = 0;
+                socklen_t len = sizeof(so_err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 ||
+                    so_err != 0) {
+                    close_session(sid, /*notify=*/true, /*graceful_eof=*/false, 0);
+                    continue;
+                }
+                session->connecting = false;
+            }
+
+            if (!session->connecting && ssl != nullptr &&
+                !session->tls_handshake_complete && (ev & (EPOLLIN | EPOLLOUT)) != 0) {
+                const int result = SSL_do_handshake(ssl);
+                if (result == 1) {
+                    session->tls_handshake_complete = true;
+                } else {
+                    const int ssl_error = SSL_get_error(ssl, result);
+                    if (ssl_error == SSL_ERROR_WANT_READ) {
+                        epoll_event mod{};
+                        mod.events = EPOLLIN | EPOLLRDHUP;
+                        mod.data.u64 = sid;
+                        (void)epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &mod);
                         continue;
                     }
-                    session->connecting = false;
+                    if (ssl_error == SSL_ERROR_WANT_WRITE) {
+                        epoll_event mod{};
+                        mod.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+                        mod.data.u64 = sid;
+                        (void)epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &mod);
+                        continue;
+                    }
+                    close_session(sid, /*notify=*/true, /*graceful_eof=*/false, 0);
+                    continue;
                 }
+            }
+
+            const bool write_ready = (ev & EPOLLOUT) != 0 ||
+                                     (ssl != nullptr && (ev & EPOLLIN) != 0);
+            if (write_ready && !session->connecting &&
+                (ssl == nullptr || session->tls_handshake_complete)) {
                 bool write_failed = false;
                 while (session->request_sent < session->request.size()) {
-                    const ssize_t sent = ::send(
-                        session->fd, session->request.data() + session->request_sent,
-                        session->request.size() - session->request_sent, MSG_NOSIGNAL);
+                    ssize_t sent = 0;
+                    if (ssl != nullptr) {
+                        const std::size_t remaining = session->request.size() - session->request_sent;
+                        const int request_size = static_cast<int>(std::min<std::size_t>(remaining, 1 << 20));
+                        sent = SSL_write(ssl, session->request.data() + session->request_sent,
+                                         request_size);
+                        if (sent <= 0) {
+                            const int ssl_error = SSL_get_error(ssl, static_cast<int>(sent));
+                            if (ssl_error == SSL_ERROR_WANT_READ) {
+                                epoll_event mod{};
+                                mod.events = EPOLLIN | EPOLLRDHUP;
+                                mod.data.u64 = sid;
+                                (void)epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &mod);
+                                break;
+                            }
+                            if (ssl_error == SSL_ERROR_WANT_WRITE) {
+                                break;
+                            }
+                            write_failed = true;
+                            break;
+                        }
+                    } else {
+                        sent = ::send(fd, session->request.data() + session->request_sent,
+                                      session->request.size() - session->request_sent, MSG_NOSIGNAL);
+                    }
                     if (sent < 0) {
                         if (errno == EINTR) {
                             continue;
@@ -438,14 +548,44 @@ void TcpHttpFlvUpstream::run_loop() {
                     epoll_event mod{};
                     mod.events = EPOLLIN | EPOLLRDHUP;
                     mod.data.u64 = sid;
-                    (void)epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, session->fd, &mod);
+                    (void)epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &mod);
                 }
             }
 
-            if ((ev & (EPOLLIN | EPOLLRDHUP)) != 0) {
+            if ((ev & (EPOLLIN | EPOLLRDHUP)) != 0 && !session->connecting &&
+                (ssl == nullptr || session->tls_handshake_complete) &&
+                session->request_sent >= session->request.size()) {
                 bool closed = false;
+                bool read_blocked = false;
                 while (!stop_.load(std::memory_order_acquire)) {
-                    const ssize_t got = ::recv(session->fd, read_buf.data(), read_buf.size(), 0);
+                    ssize_t got = 0;
+                    if (ssl != nullptr) {
+                        got = SSL_read(ssl, read_buf.data(),
+                                       static_cast<int>(read_buf.size()));
+                        if (got <= 0) {
+                            const int ssl_error = SSL_get_error(ssl, static_cast<int>(got));
+                            if (ssl_error == SSL_ERROR_WANT_READ) {
+                                read_blocked = true;
+                                break;
+                            }
+                            if (ssl_error == SSL_ERROR_WANT_WRITE) {
+                                epoll_event mod{};
+                                mod.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+                                mod.data.u64 = sid;
+                                (void)epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &mod);
+                                read_blocked = true;
+                                break;
+                            }
+                            close_session(sid, /*notify=*/true, /*graceful_eof=*/false, 0);
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        got = ::recv(fd, read_buf.data(), read_buf.size(), 0);
+                    }
+                    if (closed) {
+                        break;
+                    }
                     if (got < 0) {
                         if (errno == EINTR) {
                             continue;
@@ -498,6 +638,9 @@ void TcpHttpFlvUpstream::run_loop() {
                                   session->demuxer.http_status());
                     closed = true;
                     break;
+                }
+                if (read_blocked) {
+                    continue;
                 }
                 (void)closed;
             }

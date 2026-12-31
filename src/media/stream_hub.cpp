@@ -13,6 +13,7 @@ struct StreamHub::SubscriberState {
     std::uint64_t generation = 0;
     std::uint64_t min_sequence = 0;
     ReadyCallback on_ready;
+    SnapshotCallback on_snapshot;
     PacketCallback on_packet;
     StreamEndCallback on_end;
 
@@ -29,6 +30,7 @@ struct StreamHub::WaiterState {
     std::uint64_t generation = 0;
     std::chrono::steady_clock::time_point deadline;
     ReadyCallback on_ready;
+    SnapshotCallback on_snapshot;
     PacketCallback on_packet;
     StreamEndCallback on_end;
     TimeoutCallback on_timeout;
@@ -141,6 +143,7 @@ void StreamHub::promote_waiters_locked(
         sub->generation = stream->generation;
         sub->min_sequence = maybe_snap->last_sequence + 1;
         sub->on_ready = std::move(waiter->on_ready);
+        sub->on_snapshot = std::move(waiter->on_snapshot);
         sub->on_packet = std::move(waiter->on_packet);
         sub->on_end = std::move(waiter->on_end);
         sub->snapshot_pending = true;
@@ -538,7 +541,8 @@ AsyncSubscribeResult StreamHub::subscribe_async(const std::string& stream_key,
                                                 PacketCallback on_packet,
                                                 StreamEndCallback on_end,
                                                 TimeoutCallback on_timeout,
-                                                std::chrono::milliseconds wait_timeout) {
+                                                std::chrono::milliseconds wait_timeout,
+                                                SnapshotCallback on_snapshot) {
     auto stream = find_stream(stream_key);
     if (!stream) {
         return {AsyncSubscribeStatus::kNotFound, 0, 0};
@@ -562,6 +566,7 @@ AsyncSubscribeResult StreamHub::subscribe_async(const std::string& stream_key,
             waiter->generation = gen;
             waiter->deadline = std::chrono::steady_clock::now() + wait_timeout;
             waiter->on_ready = std::move(on_ready);
+            waiter->on_snapshot = std::move(on_snapshot);
             waiter->on_packet = std::move(on_packet);
             waiter->on_end = std::move(on_end);
             waiter->on_timeout = std::move(on_timeout);
@@ -580,6 +585,7 @@ AsyncSubscribeResult StreamHub::subscribe_async(const std::string& stream_key,
         sub->generation = gen;
         sub->min_sequence = snap.last_sequence + 1;
         sub->on_ready = std::move(on_ready);
+        sub->on_snapshot = std::move(on_snapshot);
         sub->on_packet = std::move(on_packet);
         sub->on_end = std::move(on_end);
         sub->snapshot_pending = true;
@@ -639,17 +645,21 @@ void StreamHub::deliver_snapshot_and_drain(const std::shared_ptr<StreamState>& s
         }
     };
 
-    if (snapshot.metadata) {
-        emit(*snapshot.metadata);
-    }
-    if (snapshot.video_config) {
-        emit(*snapshot.video_config);
-    }
-    if (snapshot.audio_config) {
-        emit(*snapshot.audio_config);
-    }
-    for (const auto& pkt : snapshot.packets) {
-        emit(pkt);
+    if (sub->on_snapshot) {
+        sub->on_snapshot(snapshot);
+    } else {
+        if (snapshot.metadata) {
+            emit(*snapshot.metadata);
+        }
+        if (snapshot.video_config) {
+            emit(*snapshot.video_config);
+        }
+        if (snapshot.audio_config) {
+            emit(*snapshot.audio_config);
+        }
+        for (const auto& pkt : snapshot.packets) {
+            emit(pkt);
+        }
     }
 
     for (;;) {

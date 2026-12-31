@@ -17,6 +17,9 @@
 namespace streamrelay::media {
 
 using PacketCallback = std::function<void(const MediaPacket&)>;
+// Called once with the immutable snapshot before live packets are delivered. The callback may
+// retain shared payload references while handing the batch to the subscriber's Worker.
+using SnapshotCallback = std::function<void(const GopSnapshot&)>;
 using StreamEndCallback = std::function<void(std::uint64_t generation)>;
 using ReadyCallback = std::function<void(std::uint64_t generation)>;
 using TimeoutCallback = std::function<void()>;
@@ -77,7 +80,8 @@ public:
     AsyncSubscribeResult subscribe_async(const std::string& stream_key, ReadyCallback on_ready,
                                          PacketCallback on_packet, StreamEndCallback on_end,
                                          TimeoutCallback on_timeout,
-                                         std::chrono::milliseconds wait_timeout);
+                                         std::chrono::milliseconds wait_timeout,
+                                         SnapshotCallback on_snapshot = {});
     std::size_t sweep_expired_waiters();
 
     void unsubscribe(const std::string& stream_key, std::uint64_t subscriber_id);

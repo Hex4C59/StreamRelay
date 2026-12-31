@@ -34,12 +34,15 @@ struct CliConfig {
     ServerRole role = ServerRole::kOrigin;
     streamrelay::Options options;
     streamrelay::cluster::OriginEndpoint origin;
+    streamrelay::cluster::OriginTlsConfig origin_tls;
     streamrelay::cluster::EdgeRelayConfig relay_config;
     std::string origin_relay_token;
+    std::string grant_state_path;
     bool has_control_port = false;
     bool has_control_token = false;
     bool has_rtc_port = false;
     bool has_rtc_idle_timeout = false;
+    bool has_origin_tls = false;
 };
 
 int parse_int_in_range(std::string_view text, int minimum, int maximum, const std::string& key) {
@@ -90,8 +93,14 @@ CliConfig parse_cli(int argc, char** argv) {
             has_rtmp_flag = true;
             continue;
         }
+        if (key == "--origin-tls") {
+            cfg.has_origin_tls = true;
+            cfg.origin_tls.enabled = true;
+            continue;
+        }
         if (key != "--role" && key != "--origin" && key != "--origin-grace-ms" &&
             key != "--origin-max-concurrent" && key != "--origin-relay-token" &&
+            key != "--origin-ca" && key != "--origin-server-name" && key != "--grant-state" &&
             key != "--port" && key != "--http-port" &&
             key != "--listen" && key != "--workers" && key != "--idle-timeout-ms" &&
             key != "--write-timeout-ms" && key != "--control-port" && key != "--control-token" &&
@@ -129,6 +138,21 @@ CliConfig parse_cli(int argc, char** argv) {
                 throw std::invalid_argument("empty --origin-relay-token");
             }
             cfg.origin_relay_token = std::string(text);
+        } else if (key == "--origin-ca") {
+            if (text.empty()) {
+                throw std::invalid_argument("empty --origin-ca");
+            }
+            cfg.origin_tls.ca_file = std::string(text);
+        } else if (key == "--origin-server-name") {
+            if (text.empty()) {
+                throw std::invalid_argument("empty --origin-server-name");
+            }
+            cfg.origin_tls.server_name = std::string(text);
+        } else if (key == "--grant-state") {
+            if (text.empty()) {
+                throw std::invalid_argument("empty --grant-state");
+            }
+            cfg.grant_state_path = std::string(text);
         } else if (key == "--port") {
             has_port_flag = true;
             cfg.options.port = static_cast<std::uint16_t>(parse_int_in_range(text, 0, 65535, key));
@@ -191,6 +215,20 @@ CliConfig parse_cli(int argc, char** argv) {
     if (cfg.has_rtc_idle_timeout && !cfg.has_rtc_port) {
         throw std::invalid_argument("--rtc-idle-timeout-ms requires --rtc-port");
     }
+    if (!cfg.grant_state_path.empty() && !cfg.has_control_port) {
+        throw std::invalid_argument("--grant-state requires --control-port and --control-token");
+    }
+    const bool has_tls_option = cfg.has_origin_tls || !cfg.origin_tls.ca_file.empty() ||
+                                !cfg.origin_tls.server_name.empty();
+    if (cfg.role != ServerRole::kEdge && has_tls_option) {
+        throw std::invalid_argument("origin TLS options require --role edge");
+    }
+    if (has_tls_option && !cfg.has_origin_tls) {
+        throw std::invalid_argument("--origin-ca and --origin-server-name require --origin-tls");
+    }
+    if (cfg.has_origin_tls && cfg.origin_tls.ca_file.empty()) {
+        throw std::invalid_argument("missing --origin-ca");
+    }
 
     if (!has_rtmp_flag && !has_role_flag) {
         throw std::invalid_argument("missing --rtmp or --role");
@@ -226,7 +264,7 @@ int main(int argc, char** argv) {
         std::shared_ptr<streamrelay::access::GrantStore> grants;
         std::shared_ptr<streamrelay::rtc::RtcServer> rtc;
         if (cfg.has_control_port) {
-            grants = std::make_shared<streamrelay::access::GrantStore>();
+            grants = std::make_shared<streamrelay::access::GrantStore>(cfg.grant_state_path);
             if (cfg.has_rtc_port) {
                 streamrelay::rtc::RtcConfig rtc_config;
                 rtc_config.port = cfg.options.rtc_port;
@@ -255,7 +293,7 @@ int main(int argc, char** argv) {
 
         if (cfg.role == ServerRole::kEdge) {
             auto upstream = std::make_shared<streamrelay::cluster::TcpHttpFlvUpstream>(
-                cfg.origin, cfg.origin_relay_token);
+                cfg.origin, cfg.origin_relay_token, cfg.origin_tls);
             auto relay = std::make_shared<streamrelay::cluster::EdgeRelayManager>(
                 hub, hls, upstream, cfg.relay_config);
 

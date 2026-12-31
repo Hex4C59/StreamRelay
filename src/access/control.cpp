@@ -7,12 +7,20 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <thread>
 
+#include <openssl/evp.h>
+
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace streamrelay::access {
@@ -22,6 +30,59 @@ namespace {
 constexpr std::size_t kMaxHeaderBytes = 8 * 1024;
 constexpr std::size_t kMaxBodyBytes = 4 * 1024;
 constexpr int kIoTimeoutMs = 2000;
+constexpr std::size_t kMaxGrantStateBytes = 1024 * 1024;
+constexpr std::size_t kMaxGrantEntries = 4096;
+constexpr char kGrantStateHeader[] = "STREAMRELAY_GRANTS_V1\n";
+
+int hex_value(char c);
+
+std::string hex_encode(const unsigned char* bytes, std::size_t size) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(size * 2);
+    for (std::size_t i = 0; i < size; ++i) {
+        result.push_back(kHex[bytes[i] >> 4]);
+        result.push_back(kHex[bytes[i] & 0x0F]);
+    }
+    return result;
+}
+
+bool hex_decode(std::string_view input, std::string& output, std::size_t max_bytes) {
+    if (input.size() % 2 != 0 || input.size() / 2 > max_bytes) return false;
+    output.clear();
+    output.reserve(input.size() / 2);
+    for (std::size_t i = 0; i < input.size(); i += 2) {
+        const int hi = hex_value(input[i]);
+        const int lo = hex_value(input[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        output.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
+
+std::string sha256_hex(std::string_view input) {
+    EVP_MD_CTX* context = EVP_MD_CTX_new();
+    if (context == nullptr) throw std::runtime_error("unable to allocate SHA-256 context");
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_size = 0;
+    const bool ok = EVP_DigestInit_ex(context, EVP_sha256(), nullptr) == 1 &&
+                   EVP_DigestUpdate(context, input.data(), input.size()) == 1 &&
+                   EVP_DigestFinal_ex(context, digest, &digest_size) == 1;
+    EVP_MD_CTX_free(context);
+    if (!ok) throw std::runtime_error("unable to calculate SHA-256 digest");
+    return hex_encode(digest, digest_size);
+}
+
+bool write_all_fd(int fd, std::string_view data) {
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t written = write(fd, data.data() + offset, data.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        offset += static_cast<std::size_t>(written);
+    }
+    return true;
+}
 
 bool valid_scope(std::string_view scope) {
     return !scope.empty() && scope.size() <= 128 &&
@@ -161,19 +222,163 @@ bool percent_decode(std::string_view input, std::string& out) {
     return true;
 }
 
-std::uint64_t GrantStore::hash_token(std::string_view token) {
-    // FNV-1a 64-bit; the control interface is loopback-only and the store is in-memory.
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char c : token) {
-        hash ^= c;
-        hash *= 1099511628211ULL;
-    }
-    return hash;
+GrantStore::GrantStore(std::string state_path) : state_path_(std::move(state_path)) {
+    if (!state_path_.empty()) load_state();
+}
+
+std::string GrantStore::token_digest(std::string_view token) {
+    return sha256_hex(token);
 }
 
 std::int64_t GrantStore::now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+bool GrantStore::persist_locked() const {
+    if (state_path_.empty()) return true;
+
+    std::string body = "COUNT " + std::to_string(entries_.size()) + "\n";
+    for (const auto& [digest, entry] : entries_) {
+        const std::string stream_key = hex_encode(
+            reinterpret_cast<const unsigned char*>(entry.stream_key.data()), entry.stream_key.size());
+        const std::string scope = hex_encode(
+            reinterpret_cast<const unsigned char*>(entry.scope.data()), entry.scope.size());
+        body.append(digest);
+        body.push_back('\t');
+        body.append(stream_key);
+        body.push_back('\t');
+        body.append(scope);
+        body.push_back('\t');
+        body.append(std::to_string(static_cast<unsigned int>(entry.purpose)));
+        body.push_back('\t');
+        body.append(std::to_string(entry.expires_at_ms));
+        body.push_back('\t');
+        body.append(entry.revoked ? "1\n" : "0\n");
+    }
+    const std::string output = std::string(kGrantStateHeader) + body +
+                               "CHECKSUM " + sha256_hex(body) + "\n";
+    const std::string temporary_path = state_path_ + ".tmp";
+    const int fd = open(temporary_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = write_all_fd(fd, output) && fchmod(fd, 0600) == 0 && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(temporary_path.c_str(), state_path_.c_str()) != 0) {
+        (void)unlink(temporary_path.c_str());
+        return false;
+    }
+    const std::filesystem::path parent = std::filesystem::path(state_path_).parent_path().empty()
+                                             ? std::filesystem::path(".")
+                                             : std::filesystem::path(state_path_).parent_path();
+    const int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd < 0) return false;
+    ok = fsync(parent_fd) == 0;
+    (void)close(parent_fd);
+    return ok;
+}
+
+void GrantStore::load_state() {
+    std::error_code error;
+    const auto status = std::filesystem::status(state_path_, error);
+    if (error && error.value() != ENOENT) {
+        throw std::runtime_error("grant state path is not a regular file");
+    }
+    if (error || !std::filesystem::exists(status)) {
+        throw std::runtime_error("grant state file does not exist");
+    }
+    struct stat state_stat {};
+    if (stat(state_path_.c_str(), &state_stat) != 0 || (state_stat.st_mode & 0777) != 0600) {
+        throw std::runtime_error("grant state file must have mode 0600");
+    }
+    std::ifstream input(state_path_, std::ios::binary);
+    if (!input) throw std::runtime_error("unable to read grant state file");
+    input.seekg(0, std::ios::end);
+    const auto length = input.tellg();
+    if (length < 0 || static_cast<std::uintmax_t>(length) > kMaxGrantStateBytes) {
+        throw std::runtime_error("grant state file is too large");
+    }
+    input.seekg(0, std::ios::beg);
+    std::string content(static_cast<std::size_t>(length), '\0');
+    input.read(content.data(), content.size());
+    if (!input && !content.empty()) throw std::runtime_error("grant state file is truncated");
+    if (content.rfind(kGrantStateHeader, 0) != 0) {
+        throw std::runtime_error("grant state header is invalid");
+    }
+    const std::size_t checksum_pos = content.rfind("CHECKSUM ");
+    if (checksum_pos == std::string::npos || checksum_pos < sizeof(kGrantStateHeader) - 1 ||
+        content.back() != '\n') {
+        throw std::runtime_error("grant state checksum is missing");
+    }
+    const std::string body = content.substr(sizeof(kGrantStateHeader) - 1,
+                                            checksum_pos - (sizeof(kGrantStateHeader) - 1));
+    const std::string checksum_line = content.substr(checksum_pos);
+    if (checksum_line.size() != std::string("CHECKSUM ").size() + 64 + 1 ||
+        checksum_line.compare(0, 9, "CHECKSUM ") != 0 ||
+        checksum_line.substr(9, 64) != sha256_hex(body)) {
+        throw std::runtime_error("grant state checksum mismatch");
+    }
+    std::size_t cursor = 0;
+    const auto next_line = [&body, &cursor]() -> std::string_view {
+        if (cursor >= body.size()) return {};
+        const std::size_t end = body.find('\n', cursor);
+        if (end == std::string::npos) return {};
+        const std::string_view line(body.data() + cursor, end - cursor);
+        cursor = end + 1;
+        return line;
+    };
+    const std::string_view count_line = next_line();
+    if (count_line.substr(0, 6) != "COUNT ") throw std::runtime_error("grant state count missing");
+    std::size_t expected = 0;
+    const auto count_parse = std::from_chars(count_line.data() + 6,
+                                             count_line.data() + count_line.size(), expected);
+    if (count_parse.ec != std::errc{} || count_parse.ptr != count_line.data() + count_line.size() ||
+        expected > kMaxGrantEntries) {
+        throw std::runtime_error("grant state count is invalid");
+    }
+    std::unordered_map<std::string, Entry> loaded;
+    for (std::size_t i = 0; i < expected; ++i) {
+        const std::string_view line = next_line();
+        std::array<std::string_view, 6> fields{};
+        std::size_t field = 0;
+        std::size_t start = 0;
+        while (field < fields.size()) {
+            const std::size_t tab = line.find('\t', start);
+            fields[field++] = line.substr(start, tab == std::string_view::npos ? std::string_view::npos : tab - start);
+            if (tab == std::string_view::npos) break;
+            start = tab + 1;
+        }
+        if (field != fields.size() || line.find('\t', start) != std::string_view::npos ||
+            fields[0].size() != 64 || fields[5].size() != 1) {
+            throw std::runtime_error("grant state record is malformed");
+        }
+        for (char c : fields[0]) if (hex_value(c) < 0) throw std::runtime_error("grant state digest is invalid");
+        std::string stream_key, scope;
+        if (!hex_decode(fields[1], stream_key, 512) || !hex_decode(fields[2], scope, 128) ||
+            stream_key.empty() || stream_key.size() > 512 || (!scope.empty() && !valid_scope(scope))) {
+            throw std::runtime_error("grant state field is invalid");
+        }
+        unsigned int purpose_number = 0;
+        const auto purpose_parse = std::from_chars(fields[3].data(), fields[3].data() + fields[3].size(), purpose_number);
+        std::int64_t expires_at = 0;
+        const auto expiry_parse = std::from_chars(fields[4].data(), fields[4].data() + fields[4].size(), expires_at);
+        if (purpose_parse.ec != std::errc{} || purpose_parse.ptr != fields[3].data() + fields[3].size() ||
+            purpose_number > static_cast<unsigned int>(Purpose::kRtcListen) ||
+            expiry_parse.ec != std::errc{} || expiry_parse.ptr != fields[4].data() + fields[4].size() ||
+            (fields[5][0] != '0' && fields[5][0] != '1') ||
+            loaded.find(std::string(fields[0])) != loaded.end()) {
+            throw std::runtime_error("grant state record value is invalid");
+        }
+        Entry entry;
+        entry.stream_key = std::move(stream_key);
+        entry.scope = std::move(scope);
+        entry.purpose = static_cast<Purpose>(purpose_number);
+        entry.expires_at_ms = expires_at;
+        entry.revoked = fields[5][0] == '1';
+        loaded.emplace(std::string(fields[0]), std::move(entry));
+    }
+    if (cursor != body.size()) throw std::runtime_error("grant state has trailing records");
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_ = std::move(loaded);
 }
 
 bool constant_time_equal(std::string_view a, std::string_view b) {
@@ -185,16 +390,26 @@ bool constant_time_equal(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
-std::size_t GrantStore::close_connections_locked(Entry& entry, std::string_view reason) {
+std::vector<AsyncPostTaskFn> GrantStore::take_connections_locked(Entry& entry) {
+    std::vector<AsyncPostTaskFn> tasks;
+    tasks.reserve(entry.connections.size());
+    for (auto& [id, post_task] : entry.connections) {
+        if (post_task) tasks.push_back(std::move(post_task));
+    }
+    entry.connections.clear();
+    return tasks;
+}
+
+std::size_t GrantStore::dispatch_close_tasks(const std::vector<AsyncPostTaskFn>& tasks,
+                                             std::string_view reason) {
     const std::string close_reason(reason);
     auto close_task = [close_reason](ConnectionWriter& writer) {
         writer.close_now(close_reason);
     };
     std::size_t closed = 0;
-    for (auto& [id, post_task] : entry.connections) {
+    for (const auto& post_task : tasks) {
         if (post_task && post_task(close_task)) ++closed;
     }
-    entry.connections.clear();
     return closed;
 }
 
@@ -204,7 +419,7 @@ bool GrantStore::register_grant(std::string_view token, std::string_view stream_
         expires_at_ms <= now_ms() || (!scope.empty() && !valid_scope(scope))) {
         return false;
     }
-    const std::uint64_t key = hash_token(token);
+    const std::string key = token_digest(token);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = entries_.find(key);
     if (it != entries_.end()) {
@@ -218,12 +433,34 @@ bool GrantStore::register_grant(std::string_view token, std::string_view stream_
     entry.purpose = purpose;
     entry.expires_at_ms = expires_at_ms;
     entries_.emplace(key, std::move(entry));
+    if (!persist_locked()) {
+        entries_.erase(key);
+        return false;
+    }
+    return true;
+}
+
+bool GrantStore::renew_grant(std::string_view token, std::int64_t expires_at_ms) {
+    if (token.empty() || token.size() > 256 || expires_at_ms <= now_ms()) return false;
+    const std::string key = token_digest(token);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = entries_.find(key);
+    if (it == entries_.end() || it->second.revoked || it->second.expires_at_ms <= now_ms() ||
+        expires_at_ms <= it->second.expires_at_ms) {
+        return false;
+    }
+    const std::int64_t previous = it->second.expires_at_ms;
+    it->second.expires_at_ms = expires_at_ms;
+    if (!persist_locked()) {
+        it->second.expires_at_ms = previous;
+        return false;
+    }
     return true;
 }
 
 bool GrantStore::verify(std::string_view token, std::string_view stream_key, Purpose purpose) {
     if (token.empty()) return false;
-    const std::uint64_t key = hash_token(token);
+    const std::string key = token_digest(token);
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = entries_.find(key);
     if (it == entries_.end()) return false;
@@ -236,7 +473,7 @@ bool GrantStore::authorize(std::string_view token, std::string_view stream_key,
                            Purpose purpose, const SessionContext& ctx) {
     if (token.empty() || ctx.connection_id == 0 || !ctx.post_task) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(hash_token(token));
+    auto it = entries_.find(token_digest(token));
     if (it == entries_.end()) return false;
     auto& entry = it->second;
     if (entry.revoked || entry.expires_at_ms <= now_ms() || entry.purpose != purpose ||
@@ -247,7 +484,7 @@ bool GrantStore::authorize(std::string_view token, std::string_view stream_key,
 
 void GrantStore::detach(std::string_view token, std::uint64_t connection_id) {
     if (token.empty() || connection_id == 0) return;
-    const std::uint64_t key = hash_token(token);
+    const std::string key = token_digest(token);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = entries_.find(key);
     if (it == entries_.end()) return;
@@ -260,27 +497,60 @@ void GrantStore::detach(std::string_view token, std::uint64_t connection_id) {
 }
 
 std::size_t GrantStore::revoke(std::string_view token) {
-    if (token.empty()) return 0;
-    const std::uint64_t key = hash_token(token);
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(key);
-    if (it == entries_.end()) return 0;
-    it->second.revoked = true;
-    return close_connections_locked(it->second, "access_revoked");
+    return revoke_with_status(token).closed;
+}
+
+GrantStore::RevokeResult GrantStore::revoke_with_status(std::string_view token) {
+    RevokeResult result;
+    if (token.empty()) return result;
+    const std::string key = token_digest(token);
+    std::vector<AsyncPostTaskFn> close_tasks;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find(key);
+        if (it == entries_.end() || it->second.revoked) return result;
+        it->second.revoked = true;
+        if (!persist_locked()) {
+            it->second.revoked = false;
+            result.committed = false;
+            return result;
+        }
+        close_tasks = take_connections_locked(it->second);
+    }
+    result.revoked = 1;
+    result.closed = dispatch_close_tasks(close_tasks, "access_revoked");
+    return result;
 }
 
 GrantStore::RevokeResult GrantStore::revoke_group(std::string_view scope) {
     RevokeResult result;
     if (!valid_scope(scope)) return result;
     // Serialize with authorize and retain tombstones just like a single revoke.
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& item : entries_) {
-        auto& entry = item.second;
-        if (entry.scope != scope || entry.revoked) continue;
-        entry.revoked = true;
-        ++result.revoked;
-        result.closed += close_connections_locked(entry, "access_revoked");
+    std::vector<Entry*> changed;
+    std::vector<AsyncPostTaskFn> close_tasks;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& item : entries_) {
+            auto& entry = item.second;
+            if (entry.scope != scope || entry.revoked) continue;
+            entry.revoked = true;
+            ++result.revoked;
+            changed.push_back(&entry);
+        }
+        if (result.revoked != 0 && !persist_locked()) {
+            for (Entry* entry : changed) entry->revoked = false;
+            result.revoked = 0;
+            result.committed = false;
+            return result;
+        }
+        for (Entry* entry : changed) {
+            auto tasks = take_connections_locked(*entry);
+            close_tasks.insert(close_tasks.end(),
+                               std::make_move_iterator(tasks.begin()),
+                               std::make_move_iterator(tasks.end()));
+        }
     }
+    result.closed = dispatch_close_tasks(close_tasks, "access_revoked");
     return result;
 }
 
@@ -327,16 +597,30 @@ bool GrantStore::can_release_media(std::string_view stream_key) const {
 
 std::size_t GrantStore::sweep_expired() {
     const std::int64_t now = now_ms();
-    std::size_t closed = 0;
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = entries_.begin(); it != entries_.end();) {
-        // Retain revoked entries until their original expiry to reject stale registrations.
-        if (it->second.expires_at_ms > now) {
-            ++it;
-            continue;
+    std::vector<std::pair<std::string, Entry>> removed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            // Retain revoked entries until their original expiry to reject stale registrations.
+            if (it->second.expires_at_ms > now) {
+                ++it;
+                continue;
+            }
+            removed.emplace_back(it->first, std::move(it->second));
+            it = entries_.erase(it);
         }
-        closed += close_connections_locked(it->second, "access_expired");
-        it = entries_.erase(it);
+        if (removed.empty()) return 0;
+        if (!persist_locked()) {
+            for (auto& item : removed) {
+                entries_.emplace(std::move(item.first), std::move(item.second));
+            }
+            return 0;
+        }
+    }
+    std::size_t closed = 0;
+    for (auto& item : removed) {
+        const auto tasks = take_connections_locked(item.second);
+        closed += dispatch_close_tasks(tasks, "access_expired");
     }
     return closed;
 }
@@ -576,8 +860,33 @@ void ControlServer::handle_client(int fd) {
         if (params.size() != 1 || group == params.end() || !valid_scope(group->second))
             return bad_request("invalid scope");
         const auto result = grants_->revoke_group(group->second);
-        response = http_response(200, "OK", "{\"ok\":true,\"revoked\":" + std::to_string(result.revoked) +
-                                 ",\"closed\":" + std::to_string(result.closed) + "}");
+        if (!result.committed) {
+            response = http_response(500, "Internal Server Error",
+                                     json_error("state_error", "unable to persist grant state"));
+        } else {
+            response = http_response(200, "OK", "{\"ok\":true,\"revoked\":" +
+                                                     std::to_string(result.revoked) +
+                                                     ",\"closed\":" +
+                                                     std::to_string(result.closed) + "}");
+        }
+    } else if (method == "POST" && path == "/control/v1/grants/renew") {
+        const auto token = params.find("token");
+        const auto expires = params.find("expires_at_ms");
+        std::int64_t expires_at = 0;
+        bool valid = params.size() == 2 && token != params.end() && expires != params.end() &&
+                     !token->second.empty();
+        if (valid) {
+            const char* end = expires->second.data() + expires->second.size();
+            const auto parsed = std::from_chars(expires->second.data(), end, expires_at);
+            valid = parsed.ec == std::errc{} && parsed.ptr == end;
+        }
+        if (!valid || !grants_->renew_grant(token == params.end() ? std::string_view{} : token->second,
+                                           expires_at)) {
+            response = http_response(403, "Forbidden", json_error("forbidden", "invalid or expired grant"));
+        } else {
+            response = http_response(200, "OK", "{\"ok\":true,\"expires_at_ms\":" +
+                                                 std::to_string(expires_at) + "}");
+        }
     } else if (method == "GET" && path == "/control/v1/grants/stats") {
         const auto group = params.find("scope");
         if (!params.empty() && (params.size() != 1 || group == params.end() || !valid_scope(group->second)))
@@ -597,12 +906,19 @@ void ControlServer::handle_client(int fd) {
         if (token_it2 == params.end() || token_it2->second.empty()) {
             response = http_response(400, "Bad Request", json_error("bad_request", "missing token"));
         } else {
-            const std::size_t closed = grants_->revoke(token_it2->second);
-            response = http_response(200, "OK",
-                                     "{\"ok\":true,\"closed\":" + std::to_string(closed) + "}");
+            const auto result = grants_->revoke_with_status(token_it2->second);
+            if (!result.committed) {
+                response = http_response(500, "Internal Server Error",
+                                         json_error("state_error", "unable to persist grant state"));
+            } else {
+                response = http_response(200, "OK",
+                                         "{\"ok\":true,\"closed\":" +
+                                             std::to_string(result.closed) + "}");
+            }
         }
     } else if (path == "/control/v1/streams" || path == "/control/v1/rtc/sessions" ||
                path == "/control/v1/grants" || path == "/control/v1/grants/revoke" ||
+               path == "/control/v1/grants/renew" ||
                path == "/control/v1/grants/stats" || path == "/control/v1/grants/revoke-group" ||
                (method != "GET" && method != "POST")) {
         response = http_response(405, "Method Not Allowed", json_error("method_not_allowed", "method not allowed"));

@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -215,6 +216,27 @@ class Process(unittest.TestCase):
             with self.subTest(args=args):
                 self.fail_start(["--rtmp", *args], args[0])
 
+    def test_p0_security_option_validation(self):
+        edge = ["--role", "edge", "--origin", "127.0.0.1:1935"]
+        self.fail_start(edge + ["--origin-tls"], "missing --origin-ca")
+        self.fail_start(edge + ["--origin-tls", "--origin-tls"], "duplicate --origin-tls")
+        self.fail_start(edge + ["--origin-tls", "--origin-ca", "missing-ca.pem"],
+                        "cannot read --origin-ca")
+        self.fail_start(["--rtmp", "--origin-tls", "--origin-ca", "missing-ca.pem"],
+                        "origin TLS options require --role edge")
+        self.fail_start(edge + ["--grant-state", "grants.state"],
+                        "--grant-state requires --control-port and --control-token")
+        self.fail_start(edge + ["--rtc-port", "0", "--grant-state", "grants.state"],
+                        "--rtc-port requires --control-port and --control-token")
+        with tempfile.TemporaryDirectory(prefix="streamrelay-missing-state-") as directory:
+            missing = os.path.join(directory, "missing.state")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind((HOST, 0))
+                control_port = probe.getsockname()[1]
+            self.fail_start(["--rtmp", "--port", "0", "--http-port", "0",
+                             "--control-port", str(control_port), "--control-token", "ctl",
+                             "--grant-state", missing], "grant state file does not exist")
+
     def test_ac03_port_in_use(self):
         with socket.socket() as listener:
             listener.bind((HOST, 0))
@@ -350,6 +372,35 @@ class Process(unittest.TestCase):
             proc.terminate()
             out, err = proc.communicate(timeout=4)
             self.assertEqual(proc.returncode, 0, err)
+
+    def test_ac_vlc_05_paused_publisher_sends_current_idr_without_waiting(self):
+        with child(SERVER, "--rtmp", "--port", "0", "--http-port", "0",
+                   "--workers", "2") as proc:
+            rtmp_addr, http_addr = ready(proc)
+            with socket.create_connection(rtmp_addr, 2) as pub:
+                reply = rtmp_publish(pub, "live", "paused")
+                self.assertIn(b"NetStream.Publish.Start", reply)
+                expect_event(proc, b"RTMP_PUBLISH_START key=__defaultVhost__/live/paused gen=1")
+                vcfg = make_avc_seq_header()
+                acfg = make_aac_seq_header()
+                idr = make_avc_idr(64)
+                pub.sendall(rtmp_chunk(6, 9, 1, vcfg, ts=0))
+                pub.sendall(rtmp_chunk(4, 8, 1, acfg, ts=0))
+                pub.sendall(rtmp_chunk(6, 9, 1, idr, ts=40))
+
+                viewer = http_get_raw(http_addr, "/live/paused.flv")
+                try:
+                    viewer.settimeout(2)
+                    received = bytearray()
+                    deadline = time.monotonic() + 2
+                    while b"FLV\x01\x05" not in received and time.monotonic() < deadline:
+                        received.extend(viewer.recv(65536))
+                    self.assertIn(b"HTTP/1.1 200 OK\r\n", received)
+                    self.assertIn(b"FLV\x01\x05\x00\x00\x00\x09", received)
+                    self.assertEqual(received.count(idr), 1)
+                    self.assertNotIn(b"504 Gateway Timeout", received)
+                finally:
+                    viewer.close()
 
     def test_m21_slow_reader_recovery_and_hard_disconnect(self):
         def verify_chunked_flv_stream(raw_bytes):
