@@ -100,8 +100,13 @@ async function select_current(request, type) {
     if (state[current] !== name) throw new Error('OBS did not switch ' + type + ' to ' + name);
 }
 
-async function setup(request, assets) {
+async function setup(request, assets, gopMs) {
     const scenes = [['A', 0xFF0000FF, 440], ['B', 0xFFFF0000, 880]];
+    if (!Number.isInteger(gopMs) || gopMs < 100 || gopMs > 10000) {
+        throw new Error('GOP milliseconds must be an integer from 100 through 10000');
+    }
+    const gopFrames = Math.max(1, Math.round(gopMs * video.fpsNumerator / video.fpsDenominator / 1000));
+    const x264opts = `keyint=${gopFrames} min-keyint=${gopFrames} scenecut=0`;
     const tone = hz => join(assets, 'tone_' + hz + '.wav');
     for (const [, , hz] of scenes) {
         if (!statSync(tone(hz)).isFile()) throw new Error('Missing tone file ' + tone(hz));
@@ -113,12 +118,14 @@ async function setup(request, assets) {
         ['AdvOut', 'ApplyServiceSettings', 'false'],
         ['AdvOut', 'TrackIndex', '1'],
         ['AdvOut', 'Track1Bitrate', '160'],
+        ['AdvOut', 'FFVGOPSize', String(gopFrames)],
         ['SimpleOutput', 'StreamEncoder', 'x264'],
         ['SimpleOutput', 'VBitrate', '2500'],
         ['SimpleOutput', 'ABitrate', '160'],
         ['SimpleOutput', 'Preset', 'veryfast'],
         ['SimpleOutput', 'UseAdvanced', 'true'],
-        ['SimpleOutput', 'x264Settings', 'keyint=60 min-keyint=60 scenecut=0'],
+        ['SimpleOutput', 'x264Settings', `keyint=${gopFrames} min-keyint=${gopFrames} scenecut=0`],
+        ['AdvOut', 'x264Settings', `keyint=${gopFrames} min-keyint=${gopFrames} scenecut=0`],
         ['Audio', 'SampleRate', '48000'],
     ]) {
         await request('SetProfileParameter', { parameterCategory, parameterName, parameterValue });
@@ -129,12 +136,19 @@ async function setup(request, assets) {
     mkdirSync(profileDir, { recursive: true });
     writeFileSync(
         join(profileDir, 'streamEncoder.json'),
-        JSON.stringify({ bitrate: 2500, keyint_sec: 2, preset: 'veryfast', rate_control: 'CBR' }) + '\n',
+        JSON.stringify({ bitrate: 2500, keyint_sec: 1, x264opts, preset: 'veryfast', rate_control: 'CBR' }) + '\n',
         'utf8',
     );
     await request('SetStreamServiceSettings', {
         streamServiceType: 'rtmp_custom',
         streamServiceSettings: { server: 'rtmp://127.0.0.1:1935/live', key: 'demo', use_auth: false },
+    });
+    await request('SetOutputSettings', {
+        outputName: 'adv_stream',
+        outputSettings: {
+            keyint_sec: 1,
+            x264opts,
+        },
     });
 
     await select_current(request, 'SceneCollection');
@@ -182,7 +196,7 @@ async function setup(request, assets) {
         await request('SetInputMute', { inputName: sceneName + '-Tone', inputMuted: false });
     }
     await request('SetCurrentProgramScene', { sceneName: 'M15-A' });
-    console.log(name, '720p30, x264 2500 kbps, AAC 160 kbps at 48 kHz, M15-A 440 Hz, M15-B 880 Hz');
+    console.log(name, `720p30, x264 2500 kbps, GOP ${gopMs} ms (${gopFrames} frames), AAC 160 kbps at 48 kHz, M15-A 440 Hz, M15-B 880 Hz`);
 }
 
 async function set_stream(request, active) {
@@ -205,6 +219,7 @@ async function main() {
         options: {
             url: { type: 'string', default: 'ws://127.0.0.1:4455' },
             assets: { type: 'string' },
+            'gop-ms': { type: 'string', default: '500' },
         },
     });
     const [command, scene] = positionals;
@@ -221,7 +236,8 @@ async function main() {
     try {
         const request = await identify(socket);
         if (command === 'setup') {
-            await setup(request, resolve(values.assets));
+            const gopMs = Number(values['gop-ms']);
+            await setup(request, resolve(values.assets), gopMs);
         } else if (command === 'scene') {
             await request('SetCurrentProgramScene', { sceneName: 'M15-' + scene });
             console.log('M15-' + scene);

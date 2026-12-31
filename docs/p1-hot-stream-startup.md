@@ -3,7 +3,7 @@
 ## 范围
 
 本记录对应 OpenSpec 变更 optimize-hot-stream-startup。测试保持 M1.5
-的场景 A、1280×720、30 fps、x264 CBR 2500 kbps、2 秒 GOP、AAC 160 kbps
+的场景 A、1280×720、30 fps、x264 CBR 2500 kbps、候选 500 ms GOP、AAC 160 kbps
 48 kHz 和 HTTP-FLV 播放契约。服务端只发送最新可解码 IDR 开始的当前 GOP。
 
 ## 环境与复现入口
@@ -279,3 +279,49 @@ B 连接都没有识别到旧 A 画面或 440 Hz。
 `$CACHE_ROOT/TestResults/StreamRelay/p1-20261230-1558/same-host-lag-bytes-20261231-0449/`，
 文件为 `http-A.json`、`http-B.json`、`vlc-A-watch-5s.jsonl`、
 `vlc-B-watch-5s.jsonl`、`flvjs-A-watch-5s.jsonl` 和 `flvjs-B-watch-5s.jsonl`。
+
+## 2026-12-31 VLC 绝对落后量与上线门禁
+
+为补齐时间轴关联，HTTP tap 解码同一 HTTP-FLV 流的 chunked body 和视频标签，保存
+最新视频 DTS。VLC 探针新增 `libvlc_media_player_get_time`，记录首个和最后一个
+显示帧的媒体时间。每个 5 秒窗口按
+`live_edge_dts - request_edge_dts - player_media_time` 计算绝对落后量。该方法不把
+`max_gap_ms` 当作画面落后量，且原始数据可由 `tools/m15_report.py` 复算。
+
+同机候选版 `network-caching=300` 的 A/B 窗口结果如下：
+
+- A：首帧绝对落后 `1000 ms`，窗口结束 `1730 ms`，识别画面 A 和 440 Hz。
+- B：首帧绝对落后 `0 ms`，窗口结束 `857 ms`，识别画面 B 和 880 Hz。
+
+当前 P1 上线门禁由两项共同组成。完整 30 次主测的首帧 P95 必须不高于
+`500 ms`，每个绝对落后窗口的最大值也必须不高于 `500 ms`。本次 A/B 绝对落后
+复测为每个场景 1 个 5 秒窗口，复算命令为
+`python -B tools/m15_report.py "$CACHE_ROOT/TestResults/StreamRelay/p1-20261230-1558/same-host-absolute-lag-20261231-1319/p1-absolute-lag-ab.jsonl" --absolute-lag-gate`，
+结果为绝对落后 P95 `1730 ms`、最大 `1730 ms`，门禁 `FAIL`。该结果与现有 VLC
+30 次主测 P95 `1869.962 ms` 一致，P1 仍不能上线。它是诊断证据，不能替代完整
+30 次 A/B 样本。
+
+原始证据位于
+`$CACHE_ROOT/TestResults/StreamRelay/p1-20261230-1558/same-host-absolute-lag-20261231-1319/`，
+包括 A/B JSON、合并 JSONL、VLC JSONL 和测量说明。
+
+## 2026-12-31 500 ms GOP 候选配置
+
+为消除 2 秒 GOP 对中途加入的等待上界，候选发布端改用
+`node tools/obs_control.mjs setup --gop-ms 500`。该命令在 30 fps 下写入 x264
+`keyint=15 min-keyint=15 scenecut=0`，并将 OBS 输出 `x264opts` 写为
+`keyint=15 min-keyint=15 scenecut=0`。OBS 的 `keyint_sec` 是整数秒字段，候选配置将
+其设为 `1` 作为兼容回退，实际 500 ms 间隔由 x264opts 控制。
+StreamRelay 仍只转发发布端已有的关键帧，不生成或插入关键帧。基线 2 秒 GOP
+与候选 500 ms GOP 的播放器样本必须分目录保存，不能混入同一 P1 主测组。
+
+候选实际启动日志已确认 x264 `keyint=15`、`min-keyint=15`、`scenecut=0`。同机
+VLC 30 次首帧样本为 P50 `1273.524 ms`、P95 `1288.498 ms`，flv.js 30 次为
+P50 `16.700 ms`、P95 `102.300 ms`。flv.js 通过 500 ms 首帧门禁，VLC 仍失败。
+绝对落后诊断窗口的首帧约 `1033 ms`，5 秒窗口结束约 `1792 ms`，绝对落后门禁
+同样失败。500 ms GOP 限制了发布端关键帧间隔，却没有消除 VLC 的本地初始等待，
+P1 上线门禁继续保持未通过。
+
+完整样本原始证据位于
+`$CACHE_ROOT/TestResults/StreamRelay/p1-20261230-1558/same-host-gop500-final-20261231-0635/`，
+包含 VLC/flv.js 各 30 次 JSONL、绝对落后 JSON、OBS 编码日志和复现说明。

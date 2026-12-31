@@ -89,6 +89,32 @@ def validate_p1_records(records, expected_runs=30):
                 raise ValueError(f"{key} run {row['run']} is OK without first_frame_ms")
 
 
+def absolute_lag_summary(records, limit_ms=500.0):
+    """Summarize optional publish-to-display lag samples and apply the gate."""
+    if (not isinstance(limit_ms, (int, float)) or isinstance(limit_ms, bool) or
+            not math.isfinite(limit_ms) or limit_ms < 0):
+        raise ValueError("absolute lag limit must be a finite non-negative number")
+    values = []
+    for record in records:
+        value = record.get("absolute_lag_at_end_ms")
+        if value is None:
+            continue
+        if (not isinstance(value, (int, float)) or isinstance(value, bool) or
+                not math.isfinite(value) or value < 0):
+            raise ValueError("absolute_lag_at_end_ms must be a finite non-negative number")
+        values.append(value)
+    if not values:
+        raise ValueError("no absolute lag samples")
+    p95 = percentile(values, 95)
+    return {
+        "samples": len(values),
+        "p95_ms": p95,
+        "max_ms": max(values),
+        "limit_ms": limit_ms,
+        "passed": max(values) <= limit_ms,
+    }
+
+
 def report(records, p1=False):
     records = list(records)
     if p1:
@@ -175,6 +201,10 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--p1", action="store_true",
                         help="require complete 30-attempt first-frame groups")
+    parser.add_argument("--absolute-lag-gate", action="store_true",
+                        help="apply the publish-to-display absolute lag gate")
+    parser.add_argument("--absolute-lag-limit-ms", type=float, default=500.0,
+                        help="maximum allowed absolute lag in milliseconds")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -182,6 +212,17 @@ if __name__ == "__main__":
         parser.error("provide at least one JSONL file")
     else:
         try:
-            report(read_records(args.files), p1=args.p1)
+            records = list(read_records(args.files))
+            report(records, p1=args.p1)
+            if args.absolute_lag_gate:
+                summary = absolute_lag_summary(records, args.absolute_lag_limit_ms)
+                status = "PASS" if summary["passed"] else "FAIL"
+                print(
+                    f"Absolute lag P95 {number(summary['p95_ms'])} ms, "
+                    f"max {number(summary['max_ms'])} ms, "
+                    f"limit {number(summary['limit_ms'])} ms, {status}"
+                )
+                if not summary["passed"]:
+                    raise SystemExit(1)
         except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
             parser.error(f"invalid input — {exc}")

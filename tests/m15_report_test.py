@@ -52,6 +52,27 @@ class M15ReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             m15_report.classify_join_window(-1)
 
+    def test_absolute_lag_gate_uses_end_of_window_and_maximum(self):
+        rows = [
+            {"absolute_lag_at_end_ms": 420.0},
+            {"absolute_lag_at_end_ms": 500.0},
+            {"absolute_lag_at_end_ms": 501.0},
+            {"other_metric": 12},
+        ]
+        summary = m15_report.absolute_lag_summary(rows)
+        self.assertEqual(summary["samples"], 3)
+        self.assertEqual(summary["p95_ms"], 501.0)
+        self.assertEqual(summary["max_ms"], 501.0)
+        self.assertFalse(summary["passed"])
+
+    def test_absolute_lag_gate_rejects_missing_or_invalid_samples(self):
+        with self.assertRaises(ValueError):
+            m15_report.absolute_lag_summary([{"first_frame_ms": 100.0}])
+        with self.assertRaises(ValueError):
+            m15_report.absolute_lag_summary([{"absolute_lag_at_end_ms": -1.0}])
+        with self.assertRaises(ValueError):
+            m15_report.absolute_lag_summary([{"absolute_lag_at_end_ms": 100.0}], -1)
+
 
 if __name__ == "__main__":
     unittest.main()

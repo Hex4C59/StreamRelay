@@ -70,6 +70,7 @@ def load_libvlc():
     bind("media_release", None, Ptr)
     bind("media_player_new_from_media", Ptr, Ptr)
     bind("media_player_play", ct.c_int, Ptr)
+    bind("media_player_get_time", ct.c_int64, Ptr)
     bind("media_player_stop", None, Ptr)
     bind("media_player_release", None, Ptr)
     bind("video_set_callbacks", None, Ptr, VideoLock, VideoUnlock, VideoDisplay, Ptr)
@@ -118,6 +119,7 @@ class Observation:
         self.record = {
             "player": "vlc", "mode": args.mode, "config": f"caching={args.caching}",
             "run": run, "ok": False, "first_byte_ms": None, "first_frame_ms": None,
+            "media_time_first_ms": None, "media_time_last_ms": None,
             "color_first": None, "colors": {"A": 0, "B": 0, "unknown": 0},
             "tones": {"440": 0, "880": 0, "none": 0}, "frames": 0, "max_gap_ms": None,
             "stalls": 0, "dropped": None, "ended": False, "error": None,
@@ -135,6 +137,7 @@ class Observation:
         self.previous_ns = None
         self.initial_buffered = False
         self.in_rebuffer = False
+        self.lib = None
 
     def finish(self, error=None):
         if error and not self.record["error"]:
@@ -168,6 +171,12 @@ class Observation:
             r["max_gap_ms"] = max(r["max_gap_ms"] or 0, gap)
         self.previous_ns = now
         r["frames"] += 1
+        if self.lib is not None and opaque:
+            media_time = self.lib.libvlc_media_player_get_time(opaque)
+            if media_time >= 0:
+                r["media_time_last_ms"] = int(media_time)
+                if r["media_time_first_ms"] is None:
+                    r["media_time_first_ms"] = int(media_time)
         if r["frames"] == 1 or r["frames"] % 10 == 0:
             try:
                 color = classify_color(picture)
@@ -242,6 +251,7 @@ class Observation:
 
 def run_one(lib, instance, args, run, version):
     observation = Observation(args, run, version)
+    observation.lib = lib
     # Keep every CFUNCTYPE alive until stop, event detachment and release complete.
     video = (VideoLock(observation.lock), VideoUnlock(observation.unlock), VideoDisplay(observation.display))
     audio = AudioPlay(observation.audio)
@@ -256,7 +266,7 @@ def run_one(lib, instance, args, run, version):
         player = lib.libvlc_media_player_new_from_media(media)
         if not player:
             raise RuntimeError("libvlc could not create media player")
-        lib.libvlc_video_set_callbacks(player, *video, None)
+        lib.libvlc_video_set_callbacks(player, *video, player)
         lib.libvlc_video_set_format(player, b"RV32", WIDTH, HEIGHT, WIDTH * 4)
         lib.libvlc_audio_set_callbacks(player, audio, None, None, None, None, None)
         lib.libvlc_audio_set_format(player, b"S16N", RATE, 2)

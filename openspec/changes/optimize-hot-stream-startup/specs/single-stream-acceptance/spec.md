@@ -50,3 +50,13 @@ StreamRelay SHALL 在同机回环、已有配置和可解码缓存的热流条�
 - **WHEN** 复用 AC-VLC-03 两个窗口中带帧号的 VLC 测量记录，在每版每个窗口另做至少 5 次 flv.js 独立加入，观察两种播放器首次送显及随后 5 秒
 - **THEN** 首帧和后续画面均为场景 A，音频为 440 Hz，未出现旧组画面、伪造帧、倒播或解码错误。分别记录首帧及第 5 秒的画面落后量，以及从媒体响应开始到 5 秒内发送的 HTTP 字节数
 - **AND** 按播放器和窗口并列展示优化前后的样本、差值与未测原因，不能只凭首帧 P95 宣称直播延迟或带宽改善。原有 AC-03 至 AC-06 的连续播放、重连与重推隔离判据仍适用
+
+### Requirement: 验收发布端关键帧间隔
+
+候选验收发布端 SHALL 使用固定 500 ms GOP，以限制中途加入等待下一个可解码 IDR 的时间上界。该配置属于发布端测试前置条件，StreamRelay 不生成或插入关键帧。
+
+#### Scenario: AC-VLC-09 500 ms GOP 发布端
+- **GIVEN** OBS 以 1280×720、30 fps、H.264 CBR 推流
+- **WHEN** 运行 `node tools/obs_control.mjs setup --gop-ms 500`
+- **THEN** x264 的 `keyint` 和 `min-keyint` 均为 15，OBS 输出设置中的 `x264opts` 为 `keyint=15 min-keyint=15 scenecut=0`。`keyint_sec` 使用整数秒字段作为兼容回退值
+- **AND** 候选 VLC 与 flv.js 主测、绝对落后量复测均使用该发布端配置，并单独标记基线 2 秒 GOP 与候选 500 ms GOP
